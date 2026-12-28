@@ -11,6 +11,7 @@ use common::{
     config::{Config, Fit, cache_dir, early_path, reel_path},
     monitor::{Monitor, monitors, wide},
     reel::Reel,
+    style::Style,
 };
 use player::Player;
 use std::{
@@ -26,14 +27,18 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
 };
 use windows_sys::w;
 
 static LIBRARY: &[u8] = include_bytes!("../../../assets/library.bin");
 
 const MSG_TRAY: u32 = WM_APP + 3;
+/// Timers: the regular check, the one right after windows changed, and the one that waits for the
+/// screen resolution to settle.
 const WATCH: usize = 1;
+const SOON: usize = 2;
+const RESIZED: usize = 3;
 const SETTINGS: usize = 1;
 const SHUFFLE: usize = 2;
 const PAUSE: usize = 3;
@@ -45,8 +50,8 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["--record", piece, w, h, fit, fps] => {
-            let done = record(piece, w, h, fit, fps);
+        ["--record", piece, w, h, fit, fps, style] => {
+            let done = record(piece, w, h, fit, fps, style);
             std::process::exit(i32::from(done.is_none()));
         }
         ["--shuffle"] => shuffle(),
@@ -55,10 +60,11 @@ fn main() {
 }
 
 /// Record one reel into the cache. Runs in its own process.
-fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str) -> Option<()> {
+fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str, style: &str) -> Option<()> {
+    let style = Style::parse(style)?;
     let (w, h, max_fps, fit) = (w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?, Fit::parse(fit)?);
-    let want = engine::Want { w, h, fit, max_fps, budget: Duration::from_secs(8) };
-    let path = reel_path(piece, w, h, fit, max_fps);
+    let path = reel_path(piece, w, h, fit, &style, max_fps);
+    let want = engine::Want { w, h, fit, style, max_fps, budget: Duration::from_secs(8) };
     let early = early_path(&path);
     fs::create_dir_all(cache_dir()).ok()?;
     trim_cache();
@@ -176,6 +182,12 @@ fn run() {
         APP.set(Some(app));
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         RegisterPowerSettingNotification(hwnd.cast(), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        for (first, last) in
+            [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND)]
+        {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            SetWinEventHook(first, last, null_mut(), Some(windows_changed), 0, 0, flags);
+        }
         with(|a| {
             a.tray(NIM_ADD);
             a.rebuild();
@@ -199,17 +211,18 @@ impl App {
                 self.players = monitors.into_iter().filter_map(|m| Player::open(m, &layer)).collect();
             }
         }
-        self.load();
         self.watch();
+        self.load(false);
     }
 
     fn reel_for(&self, m: &Monitor) -> PathBuf {
         let c = &self.config;
-        reel_path(c.piece_for(&m.id), m.area.w as u32, m.area.h as u32, c.fit, c.max_fps)
+        reel_path(c.piece_for(&m.id), m.area.w as u32, m.area.h as u32, c.fit, &c.style, c.max_fps)
     }
 
-    /// Give every player its reel, and record the ones that do not exist yet.
-    fn load(&mut self) {
+    /// Give every player its reel, and record the ones that do not exist yet. Behind a game that
+    /// changed the resolution that would be for nothing, so `hidden` says whether to do it there.
+    fn load(&mut self, hidden: bool) {
         let mut jobs = Vec::new();
         for i in 0..self.players.len() {
             let path = self.reel_for(&self.players[i].monitor);
@@ -228,7 +241,7 @@ impl App {
             {
                 self.players[i].show(early, reel);
             }
-            if self.asked.insert(path) {
+            if (hidden || self.players[i].visible) && self.asked.insert(path) {
                 let m = &self.players[i].monitor;
                 jobs.push([
                     self.config.piece_for(&m.id).to_string(),
@@ -236,6 +249,7 @@ impl App {
                     m.area.h.to_string(),
                     self.config.fit.name().into(),
                     self.config.max_fps.to_string(),
+                    self.config.style.key(),
                 ]);
             }
         }
@@ -265,8 +279,18 @@ impl App {
         }
         let stop = away || self.paused || (self.config.pause_on_battery && on_battery());
         let covered = if stop { Vec::new() } else { desktop::covered(self.players.iter().map(|p| p.monitor.area)) };
+        let mut revealed = false;
         for (i, p) in self.players.iter_mut().enumerate() {
-            p.run(!stop && (!covered[i] || cfg!(feature = "always-play")));
+            let visible = !stop && (!covered[i] || cfg!(feature = "always-play"));
+            if visible {
+                p.settle();
+                revealed |= !p.visible;
+            }
+            p.visible = visible;
+            p.run(visible);
+        }
+        if revealed {
+            self.load(false);
         }
     }
 
@@ -348,15 +372,30 @@ fn show_menu(hwnd: HWND, paused: bool) -> usize {
     }
 }
 
+/// Another window came to the front, was minimised or restored, or stopped moving. Wait a moment,
+/// because these come in groups, and check then instead of at the next full second.
+unsafe extern "system" fn windows_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    with(|a| {
+        if !(a.paused || a.away || a.display_off) {
+            unsafe { SetTimer(a.hwnd, SOON, 60, None) };
+        }
+    });
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER => with(App::watch),
-        WM_DISPLAYCHANGE => with(App::rebuild),
-        MSG_RECORDED => with(App::load),
+        WM_TIMER => {
+            if wp != WATCH {
+                unsafe { KillTimer(hwnd, wp) };
+            }
+            with(if wp == RESIZED { App::rebuild } else { App::watch });
+        }
+        WM_DISPLAYCHANGE => unsafe { _ = SetTimer(hwnd, RESIZED, 700, None) },
+        MSG_RECORDED => with(|a| a.load(false)),
         MSG_RELOAD => with(|a| {
             a.config = Config::load();
             a.asked.clear();
-            a.load();
+            a.load(true);
             a.watch();
         }),
         MSG_TRAY if lp as u32 == WM_LBUTTONUP => open_settings(),

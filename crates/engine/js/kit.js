@@ -1,4 +1,4 @@
-// Stands in for upstream lib/kit.js: the same exports, with the hot ones from src/shim.c.
+// Stands in for upstream lib/kit.js: the same exports, with the hot ones from src/js.rs.
 import "./locale.js";
 import * as up from "./kit-upstream.js";
 export * from "./kit-upstream.js";

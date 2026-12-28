@@ -6,6 +6,7 @@ use common::{
     config::{Fit, early_path, reel_path},
     raster::Raster,
     reel::{Reel, apply_delta},
+    style::Style,
     thumbs::{self, Thumbs},
 };
 use rune::Pixels;
@@ -30,6 +31,7 @@ pub struct Job {
     pub monitor: (u32, u32),
     pub view: (u32, u32),
     pub fit: Fit,
+    pub style: Style,
     pub max_fps: u32,
 }
 
@@ -52,7 +54,7 @@ pub fn run(jobs: Receiver<Job>, out: Pixels, mut thumbs: Thumbs, hidden: impl Fn
 
 /// Play one job until the next one arrives.
 fn show(job: &Job, jobs: &Receiver<Job>, out: &Pixels, hidden: &impl Fn() -> bool) -> Option<Job> {
-    let path = reel_path(&job.piece, job.monitor.0, job.monitor.1, job.fit, job.max_fps);
+    let path = reel_path(&job.piece, job.monitor.0, job.monitor.1, job.fit, &job.style, job.max_fps);
     let early = early_path(&path);
     let mut film = read(&path).map(|r| Film::new(r, job, 0));
     let mut child = if film.is_none() { record(job) } else { None };
@@ -94,7 +96,7 @@ fn read(path: &Path) -> Option<Reel> {
 fn record(job: &Job) -> Option<Child> {
     let exe = env::current_exe().ok()?.with_file_name("asciiwall.exe");
     let (w, h, fps) = (job.monitor.0.to_string(), job.monitor.1.to_string(), job.max_fps.to_string());
-    let args = ["--record", &job.piece, &w, &h, job.fit.name(), &fps];
+    let args = ["--record", &job.piece, &w, &h, job.fit.name(), &fps, &job.style.key()];
     Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn().ok()
 }
 

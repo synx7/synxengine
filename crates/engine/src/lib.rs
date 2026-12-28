@@ -1,15 +1,12 @@
 //! Runs upstream art pieces in QuickJS and records them as reels.
+mod js;
 mod record;
 
 pub use record::{SCENES, Want, record, still};
 
 use common::pack;
-use std::{
-    collections::HashMap,
-    ffi::{CStr, CString, c_char, c_int, c_void},
-    ops::Range,
-    ptr::null,
-};
+use js::Engine;
+use std::{collections::HashMap, ffi::CStr, ops::Range};
 
 /// The modules of the art library: `pieces/<slug>.js` and the `lib/` files they import.
 pub struct Library {
@@ -45,6 +42,12 @@ impl Library {
         }
     }
 
+    /// The source of a module.
+    fn source(&self, name: &str) -> Option<&CStr> {
+        let r = self.files.get(name)?;
+        CStr::from_bytes_with_nul(self.bytes.get(r.start..=r.end)?).ok()
+    }
+
     pub fn pieces(&self) -> Vec<String> {
         let slug = |n: &String| Some(n.strip_prefix("pieces/")?.strip_suffix(".js")?.to_string());
         let mut v: Vec<_> = self.files.keys().filter_map(slug).collect();
@@ -63,42 +66,15 @@ impl Library {
     }
 }
 
-#[repr(C)]
-struct Raw(c_void);
-
-unsafe extern "C" {
-    fn aw_new(find: extern "C" fn(*mut c_void, *const c_char, *mut usize) -> *const u8, ud: *mut c_void) -> *mut Raw;
-    fn aw_free(e: *mut Raw);
-    fn aw_error(e: *mut Raw) -> *const c_char;
-    fn aw_load(e: *mut Raw, slug: *const c_char, cols: c_int, rows: c_int) -> c_int;
-    fn aw_meta_num(e: *mut Raw, key: *const c_char) -> f64;
-    fn aw_meta_str(e: *mut Raw, key: *const c_char, out: *mut u8, cap: c_int) -> c_int;
-    fn aw_palette(e: *mut Raw, keys: *mut u32, rgb: *mut u32, cap: c_int) -> c_int;
-    fn aw_frame(e: *mut Raw, t: f64, ch: *mut u32, co: *mut u32, cols: c_int, rows: c_int) -> c_int;
-}
-
-extern "C" fn find(ud: *mut c_void, name: *const c_char, len: *mut usize) -> *const u8 {
-    // SAFETY: `ud` is the library the engine borrows, and `name` is a C string from QuickJS.
-    let (lib, name) = unsafe { (&*ud.cast::<Library>(), CStr::from_ptr(name)) };
-    match name.to_str().ok().and_then(|n| lib.files.get(n)) {
-        Some(r) => {
-            unsafe { *len = r.len() };
-            lib.bytes[r.clone()].as_ptr()
-        }
-        None => null(),
-    }
-}
-
 /// One piece, loaded and ready to draw.
 pub struct Piece<'a> {
-    raw: *mut Raw,
+    js: Engine<'a>,
     pub cols: usize,
     pub rows: usize,
     pub fps: u32,
     /// Code point and colour key of every cell in the last frame drawn.
     pub ch: Vec<u32>,
     pub co: Vec<u32>,
-    _lib: &'a Library,
 }
 
 impl<'a> Piece<'a> {
@@ -107,35 +83,17 @@ impl<'a> Piece<'a> {
         if !common::config::is_slug(slug) {
             return Err(format!("bad piece name {slug:?}"));
         }
-        let (c, r) = size.unwrap_or((0, 0));
-        let name = CString::new(slug).unwrap();
-        // SAFETY: the engine only reads the library, which outlives the piece.
-        let raw = unsafe { aw_new(find, std::ptr::from_ref(lib).cast_mut().cast()) };
-        let mut p = Piece { raw, cols: 0, rows: 0, fps: 0, ch: Vec::new(), co: Vec::new(), _lib: lib };
-        if unsafe { aw_load(raw, name.as_ptr(), c as c_int, r as c_int) } != 0 {
-            return Err(p.error());
-        }
-        (p.cols, p.rows, p.fps) = (p.num(c"cols") as usize, p.num(c"rows") as usize, p.num(c"fps") as u32);
-        if p.cols == 0 || p.rows == 0 || p.fps == 0 {
+        let js = Engine::load(lib, slug, size)?;
+        let [cols, rows, fps] = [c"cols", c"rows", c"fps"].map(|k| js.num(k) as usize);
+        if !(1..=4096).contains(&cols) || !(1..=4096).contains(&rows) || fps == 0 {
             return Err("the piece has no size or frame rate".into());
         }
-        p.ch = vec![32; p.cols * p.rows];
-        p.co = p.ch.clone();
-        Ok(p)
-    }
-
-    fn error(&self) -> String {
-        unsafe { CStr::from_ptr(aw_error(self.raw)) }.to_string_lossy().into_owned()
-    }
-
-    fn num(&self, key: &CStr) -> f64 {
-        unsafe { aw_meta_num(self.raw, key.as_ptr()) }
+        let blank = vec![32; cols * rows];
+        Ok(Piece { js, cols, rows, fps: fps as u32, ch: blank.clone(), co: blank })
     }
 
     pub fn text(&self, key: &CStr) -> String {
-        let mut b = vec![0u8; 1024];
-        let n = unsafe { aw_meta_str(self.raw, key.as_ptr(), b.as_mut_ptr(), b.len() as c_int) };
-        String::from_utf8_lossy(&b[..n as usize]).into_owned()
+        self.js.text(key)
     }
 
     /// Pictures: square cells drawn as halftone dots.
@@ -144,22 +102,10 @@ impl<'a> Piece<'a> {
     }
 
     pub fn palette(&self) -> HashMap<u32, u32> {
-        let (mut keys, mut rgb) = ([0u32; 256], [0u32; 256]);
-        let n = unsafe { aw_palette(self.raw, keys.as_mut_ptr(), rgb.as_mut_ptr(), 256) };
-        keys.into_iter().zip(rgb).take(n as usize).collect()
+        self.js.palette()
     }
 
     pub fn draw(&mut self, t: f64) -> Result<(), String> {
-        let (c, r) = (self.cols as c_int, self.rows as c_int);
-        match unsafe { aw_frame(self.raw, t, self.ch.as_mut_ptr(), self.co.as_mut_ptr(), c, r) } {
-            0 => Ok(()),
-            _ => Err(self.error()),
-        }
-    }
-}
-
-impl Drop for Piece<'_> {
-    fn drop(&mut self) {
-        unsafe { aw_free(self.raw) }
+        self.js.draw(t, self.cols, &mut self.ch, &mut self.co)
     }
 }

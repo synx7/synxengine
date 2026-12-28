@@ -3,8 +3,9 @@
 //! - `pack <ascii-magic-art>` builds the files in `assets` from a checkout.
 //! - `verify <golden.txt>` compares every piece with frames from `tools/golden.mjs` (Node).
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
-//! - `sheet <w>x<h> <out.bmp> <piece>...` draws how pieces look on a monitor of that size.
-use common::{BG, config::Fit, raster::Raster, reel::{Reel, Tile}, thumbs};
+//! - `sheet <w>x<h> <out.bmp> <style> <piece>...` draws how pieces look on such a monitor. A style
+//!   is written as in the config file, for example `dots.0.51.131.0.0.100.`.
+use common::{BG, config::Fit, raster::Raster, reel::{Reel, Tile}, style::Style, thumbs};
 use engine::{Library, Piece, SCENES, Want, record, still};
 use std::{
     collections::HashMap,
@@ -29,8 +30,8 @@ fn main() -> Res<()> {
         ["verify", golden] => verify(golden),
         ["record-all", size] => record_all(size, 1),
         ["record-all", size, every] => record_all(size, every.parse()?),
-        ["sheet", size, out, ref pieces @ ..] => sheet(size, out, pieces),
-        _ => Err("usage: pack <upstream> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <piece>...".into()),
+        ["sheet", size, out, style, ref pieces @ ..] => sheet(size, out, style, pieces),
+        _ => Err("usage: pack <upstream> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <style> <piece>...".into()),
     }
 }
 
@@ -167,7 +168,7 @@ fn icon() -> Vec<u8> {
 /// The piece as it looks on a 1920 x 1080 monitor, scaled down.
 fn thumb(lib: &Library, slug: &str) -> Res<Vec<u8>> {
     let (w, h) = (1920, 1080);
-    let want = Want { w, h, fit: Fit::Auto, max_fps: 1, budget: Duration::ZERO };
+    let want = Want { w, h, fit: Fit::Auto, style: Style::default(), max_fps: 1, budget: Duration::ZERO };
     let screen = paint(&still(lib, slug, &want).map_err(|e| format!("{slug}: {e}"))?, w as usize, h as usize);
     let edge = |i: usize, n: usize, full: usize| i * full / n..(i + 1) * full / n;
     let mut small = Vec::with_capacity(thumbs::W * thumbs::H);
@@ -204,7 +205,7 @@ fn record_all(size: &str, every: usize) -> Res<()> {
             s.spawn(|| {
                 while let Some(slug) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let clock = Instant::now();
-                    let want = Want { w, h, fit: Fit::Auto, max_fps: 20, budget: Duration::from_secs(8) };
+                    let want = Want { w, h, fit: Fit::Auto, style: Style::default(), max_fps: 15, budget: Duration::from_secs(8) };
                     let mut first = 0.0;
                     let made = record(&lib, slug, &want, |_| first = clock.elapsed().as_secs_f64()).and_then(|reel| {
                         let bytes = reel.to_bytes();
@@ -238,7 +239,7 @@ fn record_all(size: &str, every: usize) -> Res<()> {
 }
 
 /// Draw the first frame of each piece at monitor size, four times smaller, in a row.
-fn sheet(size: &str, out: &str, pieces: &[&str]) -> Res<()> {
+fn sheet(size: &str, out: &str, style: &str, pieces: &[&str]) -> Res<()> {
     const SHRINK: usize = 4;
     let (w, h) = parse_size(size)?;
     let (w, h) = (w as usize, h as usize);
@@ -248,8 +249,9 @@ fn sheet(size: &str, out: &str, pieces: &[&str]) -> Res<()> {
     let (sw, sh) = (across * (tw + 8), pieces.len().div_ceil(across) * (th + 8));
     let mut img = vec![0xff00ffu32; sw * sh];
     for (n, slug) in pieces.iter().enumerate() {
-        let want = Want { w: w as u32, h: h as u32, fit: Fit::Auto, max_fps: 5, budget: Duration::from_millis(1) };
-        let reel = record(&lib, slug, &want, |_| ()).map_err(|e| format!("{slug}: {e}"))?;
+        let style = Style::parse(style).ok_or("bad style")?;
+        let want = Want { w: w as u32, h: h as u32, fit: Fit::Auto, style, max_fps: 5, budget: Duration::ZERO };
+        let reel = still(&lib, slug, &want).map_err(|e| format!("{slug}: {e}"))?;
         let screen = paint(&reel, w, h);
         for y in 0..th {
             for x in 0..tw {

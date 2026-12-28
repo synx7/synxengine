@@ -1,4 +1,5 @@
 //! Settings as `key=value` lines in `%APPDATA%\asciiwall\config.txt`.
+use crate::style::Style;
 use std::{collections::BTreeMap, env, fs, io, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -34,6 +35,7 @@ pub struct Config {
     /// Monitor id to piece, for monitors that do not use `piece`.
     pub monitors: BTreeMap<String, String>,
     pub fit: Fit,
+    pub style: Style,
     pub max_fps: u32,
     pub pause_on_battery: bool,
 }
@@ -44,6 +46,7 @@ impl Default for Config {
             piece: "matrix-rain".into(),
             monitors: BTreeMap::new(),
             fit: Fit::Auto,
+            style: Style::default(),
             max_fps: 15,
             pause_on_battery: true,
         }
@@ -62,6 +65,7 @@ impl Config {
             match key.trim() {
                 "piece" if is_slug(value) => c.piece = value.into(),
                 "fit" => c.fit = Fit::parse(value).unwrap_or_default(),
+                "style" => c.style = Style::parse(value).unwrap_or_default(),
                 "max_fps" => c.max_fps = value.parse().unwrap_or(c.max_fps).clamp(1, 60),
                 "pause_on_battery" => c.pause_on_battery = value != "false",
                 k => {
@@ -78,9 +82,10 @@ impl Config {
 
     pub fn to_text(&self) -> String {
         let mut s = format!(
-            "piece={}\nfit={}\nmax_fps={}\npause_on_battery={}\n",
+            "piece={}\nfit={}\nstyle={}\nmax_fps={}\npause_on_battery={}\n",
             self.piece,
             self.fit.name(),
+            self.style.key(),
             self.max_fps,
             self.pause_on_battery
         );
@@ -121,8 +126,9 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// Where the recording of a piece for one monitor size lives.
-pub fn reel_path(piece: &str, w: u32, h: u32, fit: Fit, max_fps: u32) -> PathBuf {
-    cache_dir().join(format!("{piece}-{w}x{h}-{}-{max_fps}.v{}", fit.name(), crate::reel::VERSION))
+pub fn reel_path(piece: &str, w: u32, h: u32, fit: Fit, style: &Style, max_fps: u32) -> PathBuf {
+    let name = format!("{piece}-{w}x{h}-{}-{max_fps}-{}.v{}", fit.name(), style.key(), crate::reel::VERSION);
+    cache_dir().join(name)
 }
 
 /// The first seconds of a recording that is still being made, for something to show meanwhile.
@@ -137,6 +143,7 @@ mod tests {
     #[test]
     fn config_survives_a_round_trip() {
         let mut c = Config { piece: "moonlit-sea".into(), fit: Fit::Whole, max_fps: 12, ..Config::default() };
+        (c.style.look, c.style.chars) = (crate::style::Look::Dots, "o=O".into());
         c.monitors.insert(r"\\?\DISPLAY#GSM5B09#5&1".into(), "matrix-rain".into());
         assert_eq!(Config::parse(&c.to_text()), c);
     }

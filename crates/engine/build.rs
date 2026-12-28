@@ -1,8 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=quickjs");
-    println!("cargo:rerun-if-changed=src/shim.c");
     cc::Build::new()
-        .files(["quickjs/quickjs-amalgam.c", "src/shim.c"])
+        .file("quickjs/quickjs-amalgam.c")
         .opt_level(2)
         .define("NDEBUG", None)
         .flag_if_supported("-ffunction-sections")

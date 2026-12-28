@@ -1,7 +1,7 @@
 //! A reel is one recorded loop: a full first frame, then only the cells that change.
 //! Playing one costs a few varint reads and small blits per frame, and no script engine.
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAGIC: &[u8; 4] = b"AWR1";
 
 /// What one cell shows: a code point (or `DOT` + level) in a colour.

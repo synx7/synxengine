@@ -4,7 +4,7 @@ use crate::desktop::Layer;
 use common::{
     BG,
     config::early_path,
-    monitor::{Area, Monitor},
+    monitor::{Area, Monitor, area},
     raster::{Raster, bitmap_info},
     reel::{Reel, apply_delta},
 };
@@ -35,6 +35,8 @@ struct Film {
 pub struct Player {
     pub hwnd: HWND,
     pub monitor: Monitor,
+    /// Not behind another window, as far as is known.
+    pub visible: bool,
     film: Option<Film>,
     running: bool,
 }
@@ -58,7 +60,22 @@ impl Player {
             if !layer.below.is_null() {
                 SetWindowPos(hwnd, layer.below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
-            Some(Player { hwnd, monitor, film: None, running: false })
+            Some(Player { hwnd, monitor, visible: false, film: None, running: false })
+        }
+    }
+
+    /// Move the window back onto its monitor. Explorer shifts the desktop while a game changes the
+    /// screen resolution.
+    pub fn settle(&self) {
+        let Area { x, y, w, h } = self.monitor.area;
+        unsafe {
+            let mut r = std::mem::zeroed();
+            if GetWindowRect(self.hwnd, &mut r) != 0 && area(&r) != self.monitor.area {
+                let mut p = POINT { x, y };
+                ScreenToClient(GetParent(self.hwnd), &mut p);
+                SetWindowPos(self.hwnd, null_mut(), p.x, p.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(self.hwnd, null_mut(), 0);
+            }
         }
     }
 

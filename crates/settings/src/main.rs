@@ -10,6 +10,7 @@ use common::{
     BG, HOST_CLASS, MSG_RELOAD, autostart,
     config::{Config, Fit},
     monitor::{Monitor, monitors, wide},
+    style::{Look, Style, clean_chars},
     thumbs::{self, Thumbs},
 };
 use liquid::{LABEL, MONO, ROUND, Range, Theme, button, glass, metal, segments, slider, switch, theme};
@@ -77,8 +78,12 @@ struct State {
     target: Option<usize>,
     query: TextEdit,
     in_settings: bool,
-    /// The frame rate slider is held.
-    dragging: bool,
+    /// The side panel shows the finer settings of the look.
+    adjusting: bool,
+    /// The user's own characters, as typed.
+    chars: TextEdit,
+    /// The slider that is held.
+    held: Option<&'static str>,
     autostart: bool,
     /// What the wallpaper shows, and what is chosen here.
     saved: Config,
@@ -107,7 +112,9 @@ impl State {
             target: None,
             query: TextEdit::default(),
             in_settings: false,
-            dragging: false,
+            adjusting: false,
+            chars: TextEdit::new(saved.style.chars.as_str()),
+            held: None,
             autostart: autostart::is_on(),
             draft: saved.clone(),
             saved,
@@ -161,6 +168,7 @@ impl State {
                 monitor: (s.monitor.area.w as u32, s.monitor.area.h as u32),
                 view: (s.size.0 as u32, s.size.1 as u32),
                 fit: self.draft.fit,
+                style: self.draft.style.clone(),
                 max_fps: self.draft.max_fps,
             };
             if s.job.as_ref() != Some(&job) {
@@ -168,6 +176,12 @@ impl State {
                 _ = s.jobs.send(job);
             }
         }
+    }
+
+    /// Change the look. Like a piece, it is a draft until it is set as wallpaper.
+    fn restyle(&mut self, f: impl FnOnce(&mut Style)) {
+        f(&mut self.draft.style);
+        self.preview();
     }
 
     fn apply(&mut self) {
@@ -329,6 +343,136 @@ fn categories(s: &State, t: Theme) -> El {
     row().key("categories").w_full().h(34.0).scroll_x().child(chips)
 }
 
+/// How wallpapers are drawn: halftone dots, characters, digits and so on.
+fn looks(s: &State, t: Theme) -> El {
+    let chip = |look: Look| {
+        let on = s.draft.style.look == look && s.draft.style.chars.is_empty();
+        let (label, sample, key) = look.names();
+        let mut chip = row()
+            .key(key)
+            .role("radio")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, t.tint)
+            .h(32.0)
+            .px(12.0)
+            .gap(7.0)
+            .center_y()
+            .radius(10.0)
+            .fill(if on { t.primary[1].alpha(0.28) } else { t.soft })
+            .hover(t.soft)
+            .on_press(move |s: &mut State| {
+                s.chars = TextEdit::default();
+                s.restyle(|style| (style.look, style.chars) = (look, String::new()));
+            });
+        if !sample.is_empty() {
+            chip = chip.child(text(sample).font(MONO).color(if on { t.tint } else { t.faint }));
+        }
+        chip.child(text(label).font(LABEL).color(if on { t.fg } else { t.muted }))
+    };
+    let chips = Look::ALL.into_iter().fold(row().gap(6.0), |r, l| r.child(chip(l)));
+    let adjust = row()
+        .key("adjust")
+        .role("button")
+        .label("Adjust the look")
+        .checked(s.adjusting)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.tint)
+        .h(32.0)
+        .px(12.0)
+        .center()
+        .radius(10.0)
+        .fill(if s.adjusting { t.primary[1].alpha(0.28) } else { Color::TRANSPARENT })
+        .border(1.0, t.line)
+        .hover(t.soft)
+        .on_press(|s: &mut State| s.adjusting = !s.adjusting)
+        .child(text("Adjust").font(LABEL).color(t.fg));
+    row()
+        .w_full()
+        .h(34.0)
+        .gap(10.0)
+        .center_y()
+        .child(text("Look").font(LABEL).color(t.faint))
+        .child(row().key("looks").grow(1.0).min_w(0.0).scroll_x().child(chips))
+        .child(adjust)
+}
+
+/// The finer settings of the look, in the side panel.
+fn adjustments(s: &State, t: Theme) -> El {
+    let style = &s.draft.style;
+    let line = |name: &'static str, control: El| {
+        let label = text(name).font(body(13.0)).color(t.muted);
+        row().w_full().h(36.0).center_y().justify_between().child(label).child(control)
+    };
+    let amount = |key: &'static str, name: &'static str, value: u32, range: Range, set: fn(&mut Style, u32)| {
+        let held = s.held == Some(key);
+        let control = slider(key, name, value, range, 150.0, held, t, move |s: &mut State, v, held| {
+            s.held = held.then_some(key);
+            set(&mut s.draft.style, v);
+            if !held {
+                s.preview();
+            }
+        });
+        let number = row().w(38.0).justify_end().child(text(format!("{value}%")).font(MONO).color(t.faint));
+        line(name, row().center_y().gap(8.0).child(control).child(number))
+    };
+    let speeds = [50, 100, 200];
+    let speed = speeds.iter().position(|&v| v == style.speed).unwrap_or(1);
+    let names = ["0.5x", "1x", "2x"].map(String::from);
+    let chars = row().w(150.0).h(34.0).px(12.0).center_y().radius(10.0).fill(t.soft).border(1.0, t.line).child(
+        text_input(&s.chars, TextStyle::new(13.0, 400.0).mono())
+            .key("chars")
+            .label("Your own characters")
+            .single_line()
+            .grow(1.0)
+            .color(t.fg)
+            .placeholder(".oO@", t.faint)
+            .on_edit(|s: &mut State| &mut s.chars)
+            .on_input_change(|s: &mut State, _| {
+                let chars = clean_chars(&s.chars.text);
+                s.restyle(|style| style.chars = chars);
+            }),
+    );
+    let reset = row()
+        .key("reset")
+        .role("button")
+        .label("Reset the look")
+        .focusable(true)
+        .hover(t.soft)
+        .radius(6.0)
+        .px(6.0)
+        .on_press(|s: &mut State| {
+            s.chars = TextEdit::default();
+            s.restyle(|style| *style = Style::default());
+        })
+        .child(text("Reset").font(body(13.0)).color(t.tint));
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(row().w_full().justify_between().center_y().child(text("Adjust the look").font(title(18.0)).color(t.fg)).child(reset))
+        .child(el().h(6.0))
+        .child(amount("contrast", "Contrast", style.contrast, Range { min: 0, max: 100, step: 5 }, |s, v| s.contrast = v))
+        .child(amount("dot", "Dot size", style.dot_size, Range { min: 15, max: 140, step: 5 }, |s, v| s.dot_size = v))
+        .child(amount("density", "Density", style.density, Range { min: 40, max: 250, step: 10 }, |s, v| s.density = v))
+        .child(line("Your characters", chars))
+        .child(line(
+            "One colour",
+            switch("mono", "One colour", style.one_color, t, |s: &mut State| s.restyle(|x| x.one_color = !x.one_color)),
+        ))
+        .child(line(
+            "Redraw text too",
+            switch("text", "Redraw text too", style.restyle_text, t, |s: &mut State| {
+                s.restyle(|x| x.restyle_text = !x.restyle_text);
+            }),
+        ))
+        .child(el().h(4.0))
+        .child(line(
+            "Speed",
+            segments("speed", "Speed", &names, speed, t, move |s: &mut State, i| s.restyle(|x| x.speed = speeds[i])),
+        ))
+}
+
 fn card(s: &State, index: usize, t: Theme) -> El {
     let p = &s.pieces[index];
     let slug = p.slug;
@@ -378,7 +522,7 @@ fn gallery(s: &State, t: Theme) -> El {
     } else {
         col().key("grid").w_full().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).child(rows)
     };
-    col().grow(1.0).h_full().gap(12.0).child(categories(s, t)).child(grid)
+    col().grow(1.0).h_full().gap(10.0).child(categories(s, t)).child(looks(s, t)).child(grid)
 }
 
 /// The user's monitors as they stand, each playing what it would show. Press one to change it.
@@ -415,7 +559,7 @@ fn desk(s: &State, t: Theme) -> El {
 fn panel(s: &State, t: Theme) -> El {
     let mut side = glass(18.0, t).w(SIDE).h_full().padding(18.0).gap(16.0).child(desk(s, t));
     let Some(p) = s.piece(s.slug_on(s.target)).map(|i| &s.pieces[i]) else { return side };
-    if s.screens.len() > 1 {
+    if s.screens.len() > 1 && !s.adjusting {
         let mut names = vec!["All monitors".to_string()];
         names.extend((1..=s.screens.len()).map(|n| n.to_string()));
         let target = s.target.map_or(0, |i| i + 1);
@@ -444,6 +588,9 @@ fn panel(s: &State, t: Theme) -> El {
     } else {
         metal("set", "Set as wallpaper", t, State::apply).w_full().justify_between()
     };
+    if s.adjusting {
+        return side.child(adjustments(s, t)).child(el().grow(1.0)).child(set);
+    }
     side.child(words)
         .child(el().grow(1.0))
         .child(set)
@@ -468,8 +615,8 @@ fn settings(s: &State, t: Theme) -> El {
     });
     let range = Range { min: 5, max: 30, step: 5 };
     let rate = s.draft.max_fps;
-    let fps = slider("fps", "Frames per second", rate, range, 200.0, s.dragging, t, |s: &mut State, v, held| {
-        (s.draft.max_fps, s.dragging) = (v, held);
+    let fps = slider("fps", "Frames per second", rate, range, 200.0, s.held == Some("fps"), t, |s: &mut State, v, held| {
+        (s.draft.max_fps, s.held) = (v, held.then_some("fps"));
         if !held {
             s.change(|c| c.max_fps = v);
         }

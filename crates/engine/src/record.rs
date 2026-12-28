@@ -1,9 +1,11 @@
 //! Plays a piece once, fits it to a monitor and closes it into a seamless loop.
 use crate::{Library, Piece};
 use common::{
-    DOT, INK,
+    DOT, INK, SQUARE,
     config::Fit,
+    raster,
     reel::{Reel, Tile, encode_delta},
+    style::{Look, Style},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -16,8 +18,10 @@ use std::{
 
 /// Width of a text cell as a share of its height, from upstream `CELL_W`.
 const CELL_W: f64 = 0.602;
-/// Dots per picture cell along each side, from upstream `density`.
-const DENSITY: f64 = 1.31;
+/// Dot radii as a share of the dot pitch at normal size, from upstream `SIZES`.
+const RADII: [f64; 4] = [0.0786, 0.1965, 0.334, 0.5187];
+/// Upstream `gamma` at no contrast, and what full contrast adds.
+const GAMMA: (f64, f64) = (0.35, 0.8);
 /// Start late enough that pieces which build up from nothing are under way.
 const START: f64 = 5.0;
 const LONGEST: f64 = 30.0;
@@ -33,30 +37,83 @@ pub struct Want {
     pub w: u32,
     pub h: u32,
     pub fit: Fit,
+    pub style: Style,
     pub max_fps: u32,
     /// Stop recording after this long, once the loop has its shortest length.
     pub budget: Duration,
 }
 
-fn open<'a>(lib: &'a Library, slug: &str, want: &Want) -> Result<(Piece<'a>, Layout, bool), String> {
+/// A piece, ready to be recorded.
+struct Setup<'a> {
+    piece: Piece<'a>,
+    layout: Layout,
+    pen: Pen,
+    scene: bool,
+}
+
+fn open<'a>(lib: &'a Library, slug: &str, want: &Want) -> Result<Setup<'a>, String> {
+    let style = &want.style;
     let mut piece = Piece::load(lib, slug, None)?;
-    if piece.is_picture() {
-        let layout = Layout::picture(&piece, want);
-        return Ok((piece, layout, true));
+    let picture = piece.is_picture();
+    let ramp = if style.chars.is_empty() { style.look.chars() } else { Some(&*style.chars) }.map(ramp);
+    let shape = match style.look {
+        _ if ramp.is_some() => None,
+        Look::Dots => Some(Shape::Dots),
+        Look::Squares => Some(Shape::Squares),
+        Look::Dither => Some(Shape::Dither),
+        _ if picture => Some(Shape::Dots),
+        _ => None,
+    };
+    if picture {
+        let shape = shape.unwrap_or_else(|| Shape::Ramp(ramp.unwrap_or_default()));
+        let layout = Layout::picture(&piece, &shape, want);
+        return Ok(Setup { piece, layout, pen: Pen::Sampled(shape), scene: true });
     }
     let scene = SCENES.contains(&piece.text(c"category").as_str());
-    let layout = Layout::text(lib, slug, &mut piece, scene, want)?;
-    Ok((Piece::load(lib, slug, layout.regrid)?, layout, scene))
+    let mut layout = Layout::text(lib, slug, &mut piece, scene, want)?;
+    let pen = match (shape, ramp) {
+        // Dots and blocks sit on their own grid, so they redraw everything or nothing. Interfaces
+        // and lettering stay readable unless the user asks for it.
+        (Some(shape), _) if style.restyle_text || mostly_shading(&piece) => {
+            layout = layout.sampled(&shape, want);
+            Pen::Sampled(shape)
+        }
+        (None, Some(ramp)) => Pen::Ramp(ramp),
+        _ => Pen::Cells,
+    };
+    Ok(Setup { piece: Piece::load(lib, slug, layout.regrid)?, layout, pen, scene })
+}
+
+/// How frames become tiles.
+enum Pen {
+    /// The characters of the piece itself.
+    Cells,
+    /// Its cells, with shading redrawn in these characters, light to dark.
+    Ramp(Vec<u32>),
+    /// A new grid over the picture.
+    Sampled(Shape),
+}
+
+enum Shape {
+    Dots,
+    Squares,
+    Dither,
+    Ramp(Vec<u32>),
+}
+
+/// Characters sorted by how much of the cell they fill.
+fn ramp(chars: &str) -> Vec<u32> {
+    let mut v: Vec<(f64, u32)> = chars.chars().map(|c| (ink(c as u32), c as u32)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|c| c.1).collect()
 }
 
 /// A single frame, for a thumbnail.
 pub fn still(lib: &Library, slug: &str, want: &Want) -> Result<Reel, String> {
-    let (mut piece, layout, _) = open(lib, slug, want)?;
+    let Setup { mut piece, layout, pen, .. } = open(lib, slug, want)?;
     piece.draw(START)?;
     let mut film = Film { frames: Vec::new(), sheet: Sheet::new(&piece), layout: &layout, fps: 1, fade: 1 };
-    let frame =
-        if piece.is_picture() { layout.dots(&piece, &mut film.sheet) } else { layout.cells(&piece, &mut film.sheet) };
-    film.frames = vec![frame; 3];
+    film.frames = vec![layout.draw(&pen, &piece, &want.style, &mut film.sheet); 3];
     Ok(film.close(1))
 }
 
@@ -69,8 +126,8 @@ const BLOCK: usize = 12;
 /// is something to show while the rest is still being drawn.
 pub fn record(lib: &Library, slug: &str, want: &Want, early: impl FnOnce(Reel) + Send) -> Result<Reel, String> {
     let began = Instant::now();
-    let (mut piece, layout, scene) = open(lib, slug, want)?;
-    let picture = piece.is_picture();
+    let Setup { mut piece, layout, pen, scene } = open(lib, slug, want)?;
+    let speed = f64::from(want.style.speed) / 100.0;
 
     // Slow pieces get a lower frame rate rather than a recording that takes minutes.
     let mut fps = piece.fps.min(want.max_fps).max(1);
@@ -84,7 +141,7 @@ pub fn record(lib: &Library, slug: &str, want: &Want, early: impl FnOnce(Reel) +
     // step by step. Cheap pieces skip this: one core has them done before the check would be.
     let mut parallel = false;
     if threads > 1 && cost * LONGEST * f64::from(fps) > 0.5 {
-        let at = |i: u32| START + f64::from(i) / f64::from(fps);
+        let at = |i: u32| START + f64::from(i) * speed / f64::from(fps);
         let clock = Instant::now();
         (1..4).for_each(|i| _ = piece.draw(at(i)));
         cost = clock.elapsed().as_secs_f64() / 3.0;
@@ -92,8 +149,8 @@ pub fn record(lib: &Library, slug: &str, want: &Want, early: impl FnOnce(Reel) +
         _ = jumped.draw(at(3));
         parallel = jumped.ch == piece.ch && jumped.co == piece.co;
     }
-    let speed = if parallel { threads as f64 } else { 1.0 };
-    let affordable = want.budget.as_secs_f64() * 4.0 * speed / (cost * SHORTEST);
+    let cores = if parallel { threads as f64 } else { 1.0 };
+    let affordable = want.budget.as_secs_f64() * 4.0 * cores / (cost * SHORTEST);
     fps = fps.min(affordable as u32).max(5);
 
     // Dissolving text shows garbled words, so only scenes do it. Others cut.
@@ -110,8 +167,8 @@ pub fn record(lib: &Library, slug: &str, want: &Want, early: impl FnOnce(Reel) +
             let mut sheet = Sheet::new(piece);
             let frames = (start..start + BLOCK).map(|i| {
                 // Some pieces throw at a few moments, upstream too. They hold their last frame then.
-                _ = piece.draw(START + i as f64 / f64::from(fps));
-                if picture { layout.dots(piece, &mut sheet) } else { layout.cells(piece, &mut sheet) }
+                _ = piece.draw(START + i as f64 * speed / f64::from(fps));
+                layout.draw(&pen, piece, &want.style, &mut sheet)
             });
             let block = Block { frames: frames.collect(), tiles: std::mem::take(&mut sheet.tiles) };
             if out.send((start / BLOCK, block)).is_err() {
@@ -249,13 +306,14 @@ fn close_loop(frames: &mut Vec<Vec<u16>>, least: usize, fade: usize) {
 /// Collects the distinct tiles of a recording.
 struct Sheet {
     palette: HashMap<u32, u32>,
+    one_color: bool,
     tiles: Vec<Tile>,
     ids: HashMap<Tile, u16>,
 }
 
 impl Sheet {
     fn new(p: &Piece) -> Sheet {
-        let mut s = Sheet { palette: p.palette(), tiles: Vec::new(), ids: HashMap::new() };
+        let mut s = Sheet { palette: p.palette(), one_color: false, tiles: Vec::new(), ids: HashMap::new() };
         s.id(Tile { glyph: 32, rgb: INK });
         s
     }
@@ -267,8 +325,12 @@ impl Sheet {
         })
     }
 
-    fn rgb(&self, key: u32) -> u32 {
+    fn palette_rgb(&self, key: u32) -> u32 {
         self.palette.get(&key).copied().unwrap_or(INK)
+    }
+
+    fn rgb(&self, key: u32) -> u32 {
+        if self.one_color { INK } else { self.palette_rgb(key) }
     }
 }
 
@@ -281,9 +343,8 @@ struct Layout {
     regrid: Option<(usize, usize)>,
     /// Text: first piece column and row shown.
     crop: (usize, usize),
-    /// Pictures: size in pixels of one picture cell.
-    scale: f64,
-    screen: (f64, f64),
+    /// Where cell 0,0 of the piece starts on the monitor, and the size of its cells, in pixels.
+    source: [(f64, f64); 2],
 }
 
 impl Layout {
@@ -323,52 +384,87 @@ impl Layout {
             origin: [ox, oy],
             regrid,
             crop: (cx, cy),
-            scale: 0.0,
-            screen: (f64::from(want.w), f64::from(want.h)),
+            source: [
+                (f64::from(ox) - cx as f64 * cell[0], cell[0]),
+                (f64::from(oy) - cy as f64 * cell[1], cell[1]),
+            ],
         }
     }
 
-    fn picture(p: &Piece, want: &Want) -> Layout {
+    fn picture(p: &Piece, shape: &Shape, want: &Want) -> Layout {
         let (w, h) = (f64::from(want.w), f64::from(want.h));
-        let (sx, sy) = (w / p.cols as f64, h / p.rows as f64);
-        let scale = if want.fit == Fit::Whole { sx.min(sy) * 0.84 } else { sx.max(sy) };
-        // Heavy crops would make dots huge. The picture is resampled, so cap their size instead.
-        let dot = (scale / DENSITY).min(w.min(h) / 120.0).round().max(3.0);
-        let size = ((w / dot).ceil() as usize, (h / dot).ceil() as usize);
-        Layout { scale, ..Layout::centred(size, [dot, dot], None, want) }
+        let (pc, pr) = (p.cols as f64, p.rows as f64);
+        let scale = if want.fit == Fit::Whole { (w / pc).min(h / pr) * 0.84 } else { (w / pc).max(h / pr) };
+        let own = Layout::centred((p.cols, p.rows), [1.0, 1.0], None, want);
+        let source = [((w - pc * scale) / 2.0, scale), ((h - pr * scale) / 2.0, scale)];
+        Layout { source, ..own }.sampled(shape, want)
     }
 
-    fn cells(&self, p: &Piece, sheet: &mut Sheet) -> Vec<u16> {
+    /// Lay a grid for `shape` over the whole monitor. It samples the piece where that shows.
+    fn sampled(&self, shape: &Shape, want: &Want) -> Layout {
+        let (w, h) = (f64::from(want.w), f64::from(want.h));
+        // Heavy crops would make dots huge. The picture is resampled, so cap their size instead.
+        let cell = self.source[0].1.min(w.min(h) / 92.0);
+        let pitch = |per_cell: f64, least: f64| (cell / (per_cell * f64::from(want.style.density) / 131.0)).round().max(least);
+        let size = match shape {
+            Shape::Dots | Shape::Squares => [pitch(1.31, 3.0); 2],
+            Shape::Dither => [pitch(2.0, 2.0); 2],
+            Shape::Ramp(_) => {
+                let cw = pitch(0.9, 5.0);
+                [cw, (cw / CELL_W).round()]
+            }
+        };
+        let grid = ((w / size[0]).ceil() as usize, (h / size[1]).ceil() as usize);
+        Layout { source: self.source, regrid: self.regrid, ..Layout::centred(grid, size, None, want) }
+    }
+
+    fn draw(&self, pen: &Pen, p: &Piece, style: &Style, sheet: &mut Sheet) -> Vec<u16> {
+        sheet.one_color = style.one_color;
+        match pen {
+            Pen::Cells => self.cells(p, None, style, sheet),
+            Pen::Ramp(ramp) => self.cells(p, Some(ramp), style, sheet),
+            Pen::Sampled(shape) => self.sample(p, shape, style, sheet),
+        }
+    }
+
+    fn cells(&self, p: &Piece, ramp: Option<&[u32]>, style: &Style, sheet: &mut Sheet) -> Vec<u16> {
+        let tones = ramp.map(|r| (r, tones(p, sheet, style)));
         let mut out = Vec::with_capacity(self.cols * self.rows);
         for y in 0..self.rows {
             for x in 0..self.cols {
                 let i = (y + self.crop.1) * p.cols + x + self.crop.0;
-                let (glyph, key) = (p.ch[i], p.co[i]);
-                out.push(if glyph == 32 { 0 } else { sheet.id(Tile { glyph, rgb: sheet.rgb(key) }) });
+                let mut tile = Tile { glyph: p.ch[i], rgb: sheet.rgb(p.co[i]) };
+                if let Some((ramp, tones)) = &tones
+                    && tones[i] >= 0.0
+                {
+                    let step = (tones[i] * ramp.len() as f64) as usize;
+                    tile.glyph = if tones[i] == 0.0 { 32 } else { ramp[step.min(ramp.len() - 1)] };
+                    tile.rgb = lift(tile.rgb);
+                }
+                out.push(if tile.glyph == 32 { 0 } else { sheet.id(tile) });
             }
         }
         out
     }
 
     /// Halftone, after upstream `paintTone`: brightness is spread between its 4th and 98.5th
-    /// percentile, then an ordered 4 x 4 pattern picks one of four dot sizes.
-    fn dots(&self, p: &Piece, sheet: &mut Sheet) -> Vec<u16> {
-        const BAYER: [f64; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.];
+    /// percentile. An ordered pattern then picks a dot size, a character, or on and off.
+    fn sample(&self, p: &Piece, shape: &Shape, style: &Style, sheet: &mut Sheet) -> Vec<u16> {
+        let mut known = HashMap::new();
+        let mut light = |g: u32, k: u32| *known.entry((g, k)).or_insert_with(|| ink(g) * luma(sheet.palette_rgb(k)));
         let light: Vec<f64> =
-            p.ch.iter().zip(&p.co).map(|(&g, &k)| if g == 32 { -1.0 } else { ink(g) * luma(sheet.rgb(k)) }).collect();
+            p.ch.iter().zip(&p.co).map(|(&g, &k)| if g == 32 { -1.0 } else { light(g, k) }).collect();
         let (low, high) = spread(&light);
-        let (left, top) = (
-            (self.screen.0 - p.cols as f64 * self.scale) / 2.0,
-            (self.screen.1 - p.rows as f64 * self.scale) / 2.0,
-        );
+        let curve = 1.1 * gamma(style) / GAMMA.0;
         let mut colors = HashMap::new();
         let mut out = Vec::with_capacity(self.cols * self.rows);
         for j in 0..self.rows {
             for i in 0..self.cols {
-                let at = |n: usize, origin: i32, start: f64| {
-                    ((n as f64 + 0.5) * f64::from(self.cell[0]) + f64::from(origin) - start) / self.scale - 0.5
+                let at = |axis: usize, n: usize| {
+                    let (start, size) = self.source[axis];
+                    ((n as f64 + 0.5) * f64::from(self.cell[axis]) + f64::from(self.origin[axis]) - start) / size - 0.5
                 };
-                let (fx, fy) = (at(i, self.origin[0], left), at(j, self.origin[1], top));
+                let (fx, fy) = (at(0, i), at(1, j));
                 if fx < -0.5 || fy < -0.5 || fx > p.cols as f64 - 0.5 || fy > p.rows as f64 - 0.5 {
                     out.push(0);
                     continue;
@@ -384,15 +480,23 @@ impl Layout {
                     out.push(0);
                     continue;
                 }
-                let tone = ((value - low) / (high - low)).clamp(0.0, 1.0).powf(1.1) * 4.0 - 0.5;
-                let up = tone - tone.floor() > (BAYER[(j & 3) * 4 + (i & 3)] + 0.5) / 16.0;
-                let level = tone.floor() as i32 + i32::from(up);
-                out.push(if level < 0 {
-                    0
-                } else {
-                    let (key, level) = (p.co[near], level.min(3) as u32);
-                    let rgb = *colors.entry(key).or_insert_with(|| brighten(sheet.rgb(key)));
-                    sheet.id(Tile { glyph: DOT + level, rgb })
+                let tone = ((value - low) / (high - low)).clamp(0.0, 1.0).powf(curve);
+                let glyph = match shape {
+                    Shape::Dither => (tone > (bayer8(i, j) + 0.5) / 64.0).then_some(0x2588),
+                    Shape::Ramp(r) => stepped(tone, r.len(), i, j).map(|n| r[n]),
+                    Shape::Dots | Shape::Squares => stepped(tone, RADII.len(), i, j).map(|n| {
+                        let square = matches!(shape, Shape::Squares);
+                        // Half the side of a square with the area of the dot.
+                        let size = RADII[n] * f64::from(style.dot_size) / 51.0 * if square { 0.886 } else { 1.0 };
+                        (if square { SQUARE } else { DOT }) + (size * 200.0).round().clamp(1.0, 255.0) as u32
+                    }),
+                };
+                out.push(match glyph {
+                    None => 0,
+                    Some(glyph) => {
+                        let rgb = *colors.entry(p.co[near]).or_insert_with_key(|&k| brighten(sheet.rgb(k)));
+                        sheet.id(Tile { glyph, rgb })
+                    }
                 });
             }
         }
@@ -400,13 +504,79 @@ impl Layout {
     }
 }
 
-/// Ink a glyph puts in its cell. Pictures only use the block characters.
+/// Which of `n` steps a tone falls on. An ordered 4 x 4 pattern blends neighbouring steps.
+fn stepped(tone: f64, n: usize, x: usize, y: usize) -> Option<usize> {
+    const BAYER: [f64; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.];
+    let t = tone * n as f64 - 0.5;
+    let up = t - t.floor() > (BAYER[(y & 3) * 4 + (x & 3)] + 0.5) / 16.0;
+    let step = t.floor() as i64 + i64::from(up);
+    (step >= 0).then_some((step as usize).min(n - 1))
+}
+
+/// Threshold 0..64 of an 8 x 8 ordered pattern.
+fn bayer8(x: usize, y: usize) -> f64 {
+    (0..3).fold(0, |v, bit| {
+        let (a, b) = ((x >> bit) & 1, (y >> bit) & 1);
+        v | ((a ^ b) * 2 + b) << (2 * (2 - bit))
+    }) as f64
+}
+
+fn gamma(style: &Style) -> f64 {
+    GAMMA.0 + GAMMA.1 * f64::from(style.contrast) / 100.0
+}
+
+/// Does a look redraw this character? Shading blocks, and the punctuation of pieces that shade
+/// with it, such as a spinning torus.
+fn shading(p: &Piece) -> impl Fn(u32) -> bool {
+    let ramp = |g: u32| char::from_u32(g).is_some_and(|c| ".,:;-~=+*!#%@$&".contains(c));
+    let count = |f: &dyn Fn(u32) -> bool| p.ch.iter().filter(|&&g| g != 32 && f(g)).count();
+    let letter = |g: u32| char::from_u32(g).is_some_and(|c| c.is_ascii_alphanumeric());
+    let inked = count(&|_| true);
+    let rendered = inked > 0 && count(&ramp) * 2 >= inked && count(&letter) * 20 < inked;
+    move |g| (0x2580..=0x259f).contains(&g) || rendered && ramp(g)
+}
+
+fn mostly_shading(p: &Piece) -> bool {
+    let shade = shading(p);
+    let (inked, shaded) = p.ch.iter().filter(|&&g| g != 32).fold((0, 0), |(n, s), &g| (n + 1, s + usize::from(shade(g))));
+    shaded * 4 >= inked
+}
+
+/// After upstream `densityGrid`: how dark each cell is, 0 to 1 over the range of the frame, or
+/// -1 for cells that keep their character.
+fn tones(p: &Piece, sheet: &Sheet, style: &Style) -> Vec<f64> {
+    let shade = shading(p);
+    let mut known = HashMap::new();
+    let mut tone = |g: u32, k: u32| *known.entry((g, k)).or_insert_with(|| ink(g) * luma(sheet.palette_rgb(k)));
+    let redraw = |g: u32| g != 32 && (style.restyle_text || shade(g));
+    let mut v: Vec<f64> = p.ch.iter().zip(&p.co).map(|(&g, &k)| if redraw(g) { tone(g, k) } else { -1.0 }).collect();
+    let max = v.iter().fold(0.0, |a: f64, &b| a.max(b));
+    let min = v.iter().filter(|t| **t >= 0.004).fold(max, |a, &b| a.min(b));
+    let low = if max - min > 0.05 { min } else { 0.0 };
+    for t in v.iter_mut().filter(|t| **t >= 0.0) {
+        *t = if *t < 0.004 { 0.0 } else { ((*t - low).max(0.0) / (max - low)).powf(gamma(style)).max(1e-4) };
+    }
+    v
+}
+
+/// After upstream `lift`: raise dark colours, because the characters carry the shading now.
+fn lift(rgb: u32) -> u32 {
+    let c = channels(rgb).map(|v| v / 255.0);
+    let (max, min) = (c.iter().fold(0.0, |a: f64, &b| a.max(b)), c.iter().fold(1.0, |a: f64, &b| a.min(b)));
+    let (light, range) = ((max + min) / 2.0, max - min);
+    let to = light.max(0.2 + 0.5 * light.sqrt());
+    let spread = |l: f64| 1.0 - (2.0 * l - 1.0).abs();
+    let keep = if range > 0.0 { spread(to) / spread(light) } else { 0.0 };
+    c.iter().fold(0, |acc, v| (acc << 8) | (((v - light) * keep + to).clamp(0.0, 1.0) * 255.0).round() as u32)
+}
+
+/// Ink a glyph puts in its cell. Shading counts as its nominal darkness, as upstream has it.
 fn ink(glyph: u32) -> f64 {
     const LEVELS: [f64; 8] = [0.135, 0.257, 0.378, 0.51, 0.635, 0.757, 0.878, 1.0];
     match glyph {
         0x2581..=0x2588 => LEVELS[glyph as usize - 0x2581],
         0x2591..=0x2593 => f64::from(glyph - 0x2590) * 0.25,
-        _ => 0.4,
+        _ => f64::from(raster::ink(glyph)),
     }
 }
 
@@ -487,7 +657,7 @@ mod tests {
     use super::*;
 
     fn want(w: u32, h: u32) -> Want {
-        Want { w, h, fit: Fit::Auto, max_fps: 20, budget: Duration::from_secs(1) }
+        Want { w, h, fit: Fit::Auto, style: Style::default(), max_fps: 20, budget: Duration::from_secs(1) }
     }
 
     /// The shown cells must cover the monitor on every shape, with no cell fully outside it.
@@ -503,6 +673,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordered_patterns_use_every_threshold_once() {
+        let mut seen: Vec<u32> = (0..64).map(|i| bayer8(i % 8, i / 8) as u32).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ramps_run_from_light_to_dark() {
+        assert_eq!(ramp("@.#:").first(), Some(&('.' as u32)));
+        assert_eq!(ramp("\u{2588}\u{2591}\u{2593}"), [0x2591, 0x2593, 0x2588]);
+    }
+
+    #[test]
+    fn lifting_keeps_the_hue_and_raises_dark_colours() {
+        assert_eq!(lift(0xffffff), 0xffffff);
+        let [r, g, b] = channels(lift(0x200000));
+        assert!(r > 150.0 && g == b && g < r / 2.0, "{r} {g} {b}");
     }
 
     #[test]

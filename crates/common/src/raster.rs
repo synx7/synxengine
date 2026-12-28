@@ -1,6 +1,6 @@
 //! Turns tiles into pixels. Each glyph is stored once as 17-level coverage and coloured while it
 //! is drawn, so a glyph in 60 colours costs one small bitmap.
-use crate::{BG, DOT, DOT_RADII, reel::Tile};
+use crate::{BG, DOT, SQUARE, reel::Tile};
 use std::{collections::HashMap, ptr::null_mut};
 use windows_sys::Win32::Graphics::Gdi::*;
 
@@ -94,6 +94,12 @@ impl Raster {
     }
 }
 
+/// Share of its cell that a glyph covers.
+pub fn ink(glyph: u32) -> f32 {
+    let r = Raster::new(&[Tile { glyph, rgb: 0xffffff }], [16, 26]);
+    r.masks.iter().map(|&m| f32::from(m)).sum::<f32>() / (16.0 * 26.0 * 16.0)
+}
+
 fn avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     return is_x86_feature_detected!("avx2");
@@ -144,8 +150,12 @@ fn drawn(glyph: u32, w: usize, h: usize) -> Option<Vec<u8>> {
                 (bits >> BRAILLE[c][l]) & 1 == 1 && dx * dx + dy * dy <= r * r
             })
         }
+        g if g >= SQUARE => {
+            let r = (g & 0xff) as f32 / 200.0;
+            sample(w, h, |x, y| (x - 0.5).abs() <= r && (y - 0.5).abs() <= r)
+        }
         g if g >= DOT => {
-            let r = DOT_RADII[(g - DOT) as usize & 3];
+            let r = (g & 0xff) as f32 / 200.0;
             sample(w, h, |x, y| (x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5) <= r * r)
         }
         _ => return None,
@@ -245,11 +255,6 @@ pub fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
 mod tests {
     use super::*;
 
-    fn ink(glyph: u32) -> f32 {
-        let r = Raster::new(&[Tile { glyph, rgb: 0xffffff }], [16, 26]);
-        r.masks.iter().map(|&m| f32::from(m)).sum::<f32>() / (16.0 * 26.0 * 16.0)
-    }
-
     #[test]
     fn glyphs_cover_what_their_shape_says() {
         assert_eq!(ink(' ' as u32), 0.0);
@@ -257,7 +262,8 @@ mod tests {
         assert!((ink('▄' as u32) - 0.5).abs() < 0.01);
         assert!((ink('▟' as u32) - 0.75).abs() < 0.01);
         assert!((ink('▘' as u32) - 0.25).abs() < 0.01);
-        assert!(ink(DOT) < ink(DOT + 1) && ink(DOT + 1) < ink(DOT + 3));
+        assert!(ink(DOT + 20) < ink(DOT + 60) && ink(DOT + 60) < ink(SQUARE + 60));
+        assert!((ink(DOT + 100) - 0.785).abs() < 0.01 && ink(SQUARE + 100) == 1.0);
         assert!(ink('⣿' as u32) > ink('⠁' as u32) * 7.0);
         assert!((0.05..0.6).contains(&ink('W' as u32)), "Consolas draws text");
     }

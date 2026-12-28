@@ -57,7 +57,12 @@ pub fn covered(monitors: impl Iterator<Item = Area>) -> Vec<bool> {
             if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
                 return 1;
             }
-            // Overlays and the desktop itself do not hide the wallpaper.
+            // Windows come from the top down. "Show desktop" lifts the desktop over full-screen
+            // apps without minimising them, so whatever lies below the desktop hides nothing.
+            if is_desktop(h) {
+                return 0;
+            }
+            // Overlays do not hide the wallpaper either.
             let style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
             if style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
                 return 1;
@@ -77,7 +82,7 @@ pub fn covered(monitors: impl Iterator<Item = Area>) -> Vec<bool> {
                     continue;
                 }
                 DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
-                *hit = cloaked == 0 && !is_desktop(h);
+                *hit = cloaked == 0;
             }
             i32::from(scan.hit.iter().any(|h| !h))
         }

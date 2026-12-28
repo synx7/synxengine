@@ -1,6 +1,6 @@
 //! The connected monitors, in real pixels.
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::HiDpi::*};
 use windows_sys::core::BOOL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +53,11 @@ pub fn monitors() -> Vec<Monitor> {
         1
     }
     let mut v: Vec<Monitor> = Vec::new();
-    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &raw mut v as LPARAM) };
+    unsafe {
+        // Without this, a program that has not set its awareness yet gets scaled sizes.
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        EnumDisplayMonitors(null_mut(), null(), Some(each), &raw mut v as LPARAM);
+        SetThreadDpiAwarenessContext(before);
+    }
     v
 }

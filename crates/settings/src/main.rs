@@ -28,7 +28,7 @@ use std::{
     sync::mpsc::{Sender, channel},
     time::{SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, PostMessageW};
+use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
 
 static INDEX: &str = include_str!("../../../assets/index.tsv");
 static THUMBS: &[u8] = include_bytes!("../../../assets/thumbs.bin");
@@ -240,6 +240,18 @@ fn screens() -> Vec<Screen> {
         Screen { monitor: m, at, size, picture, jobs, job: None }
     };
     list.iter().cloned().map(place).collect()
+}
+
+/// Rune does not take the window icon from the exe.
+fn set_icon() {
+    unsafe {
+        let window = FindWindowW(null(), wide(TITLE).as_ptr());
+        for (kind, size) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let n = GetSystemMetrics(size);
+            let icon = LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, n, n, LR_DEFAULTCOLOR);
+            PostMessageW(window, WM_SETICON, kind as usize, icon as isize);
+        }
+    }
 }
 
 fn minimised() -> bool {
@@ -507,5 +519,10 @@ fn main() {
     };
     let mut options = WindowOptions::default();
     options.resizable = false;
-    App::new(spec).cpu_first(CpuFirst::Only).color_scheme(ColorScheme::Dark).window_options(options).run();
+    App::new(spec)
+        .cpu_first(CpuFirst::Only)
+        .color_scheme(ColorScheme::Dark)
+        .window_options(options)
+        .on_window(|_| set_icon())
+        .run();
 }

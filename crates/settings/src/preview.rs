@@ -55,7 +55,7 @@ fn show(job: &Job, jobs: &Receiver<Job>, out: &Pixels, hidden: &impl Fn() -> boo
     let path = reel_path(&job.piece, job.monitor.0, job.monitor.1, job.fit, job.max_fps);
     let early = early_path(&path);
     let mut film = read(&path).map(|r| Film::new(r, job, 0));
-    let mut child = if film.is_none() { record(job, &early) } else { None };
+    let mut child = if film.is_none() { record(job) } else { None };
     loop {
         let wait = film.as_ref().map_or(POLL, |f| Duration::from_millis(1000 / u64::from(f.reel.fps)));
         match jobs.recv_timeout(wait) {
@@ -91,8 +91,7 @@ fn read(path: &Path) -> Option<Reel> {
     Reel::from_bytes(&fs::read(path).ok()?)
 }
 
-fn record(job: &Job, early: &Path) -> Option<Child> {
-    _ = fs::remove_file(early);
+fn record(job: &Job) -> Option<Child> {
     let exe = env::current_exe().ok()?.with_file_name("asciiwall.exe");
     let (w, h, fps) = (job.monitor.0.to_string(), job.monitor.1.to_string(), job.max_fps.to_string());
     let args = ["--record", &job.piece, &w, &h, job.fit.name(), &fps];

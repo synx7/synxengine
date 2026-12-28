@@ -96,7 +96,8 @@ impl Player {
         self.running = on;
         unsafe {
             match &mut self.film {
-                Some(f) if on => {
+                // A piece that never changes has one empty delta per frame, and needs no timer.
+                Some(f) if on && f.reel.deltas.len() > f.reel.frames as usize => {
                     (f.since, f.shown) = (Instant::now(), 0);
                     SetCoalescableTimer(self.hwnd, FRAME, 1000 / f.reel.fps, None, 8);
                 }

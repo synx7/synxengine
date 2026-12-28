@@ -7,11 +7,10 @@ mod desktop;
 mod player;
 
 use common::{
-    BG, HOST_CLASS, MSG_RECORDED, MSG_RELOAD, autostart,
+    HOST_CLASS, MSG_RECORDED, MSG_RELOAD, autostart,
     config::{Config, Fit, cache_dir, early_path, reel_path},
     monitor::{Monitor, monitors, wide},
-    raster::Raster,
-    reel::{Reel, Tile},
+    reel::Reel,
 };
 use player::Player;
 use std::{
@@ -26,8 +25,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
-    System::{Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
+    System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 use windows_sys::w;
@@ -218,19 +216,19 @@ impl App {
             if self.players[i].shows(&path) {
                 continue;
             }
-            let early = early_path(&path);
             if let Some(reel) = read(&path) {
                 self.asked.remove(&path);
                 self.players[i].show(path, reel);
-            } else if self.asked.contains(&path) {
-                if !self.players[i].shows(&early)
-                    && let Some(reel) = read(&early)
-                {
-                    self.players[i].show(early, reel);
-                }
-            } else {
-                _ = fs::remove_file(early);
-                self.asked.insert(path);
+                continue;
+            }
+            // The start of the loop may be there already, also from a preview in the gallery.
+            let early = early_path(&path);
+            if !self.players[i].shows(&early)
+                && let Some(reel) = read(&early)
+            {
+                self.players[i].show(early, reel);
+            }
+            if self.asked.insert(path) {
                 let m = &self.players[i].monitor;
                 jobs.push([
                     self.config.piece_for(&m.id).to_string(),
@@ -322,19 +320,11 @@ fn open_settings() {
     }
 }
 
-/// The tray icon: an @ on the wallpaper background.
+/// The icon in this exe, at the size the tray uses.
 fn icon() -> HICON {
     unsafe {
-        let n = GetSystemMetrics(SM_CXSMICON) as u32;
-        let mut px = vec![BG; (n * n) as usize];
-        Raster::new(&[Tile { glyph: '@' as u32, rgb: 0xff5fb0 }], [n, n]).block(&[0], 1, (1, 1), &mut px);
-        px.iter_mut().for_each(|p| *p |= 0xff00_0000);
-        let color = CreateBitmap(n as i32, n as i32, 1, 32, px.as_ptr().cast());
-        let mask = CreateBitmap(n as i32, n as i32, 1, 1, null());
-        let icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
-        DeleteObject(color);
-        DeleteObject(mask);
-        icon
+        let n = GetSystemMetrics(SM_CXSMICON);
+        LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, n, n, LR_DEFAULTCOLOR)
     }
 }
 

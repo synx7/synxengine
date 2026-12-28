@@ -4,7 +4,7 @@
 //! - `verify <golden.txt>` compares every piece with frames from `tools/golden.mjs` (Node).
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
 //! - `sheet <w>x<h> <out.bmp> <piece>...` draws how pieces look on a monitor of that size.
-use common::{BG, config::Fit, raster::Raster, reel::Reel, thumbs};
+use common::{BG, config::Fit, raster::Raster, reel::{Reel, Tile}, thumbs};
 use engine::{Library, Piece, SCENES, Want, record, still};
 use std::{
     collections::HashMap,
@@ -77,6 +77,7 @@ fn pack(from: &Path) -> Res<()> {
     fs::write("assets/library.bin", &packed)?;
     fs::write("assets/thumbs.bin", &thumbs)?;
     fs::write("assets/index.tsv", index)?;
+    fs::write("assets/icon.ico", icon())?;
     println!("{} pieces: library {} KB, thumbnails {} KB", rows.len(), packed.len() / 1024, thumbs.len() / 1024);
     Ok(())
 }
@@ -128,6 +129,39 @@ fn verify(golden: &str) -> Res<()> {
 fn steady_colors(src: &str) -> String {
     const KEY: &str = "const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);";
     src.replace(KEY, &format!("{KEY} r = (r & 248) + 4; g = (g & 248) + 4; b = (b & 248) + 4;"))
+}
+
+/// An @ on a pink tile, in the sizes Windows asks for.
+fn icon() -> Vec<u8> {
+    const SIZES: [u32; 4] = [16, 24, 32, 48];
+    let (mut head, mut images) = (vec![0, 0, 1, 0, SIZES.len() as u8, 0], Vec::new());
+    for n in SIZES {
+        let glyph = Raster::new(&[Tile { glyph: '@' as u32, rgb: 0xffffff }], [n, n]);
+        let mut ink = vec![0; (n * n) as usize];
+        glyph.block(&[0], 1, (1, 1), &mut ink);
+        let start = 6 + 16 * SIZES.len() + images.len();
+        let info = [40, n, n * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0];
+        info.iter().for_each(|v: &u32| images.extend(v.to_le_bytes()));
+        for y in (0..n).rev() {
+            for x in 0..n {
+                let mix = |a: u32, b: u32, t: u32| (a * (255 - t) + b * t) / 255;
+                let down = y * 255 / n;
+                let [r, g, b] = [(0xff, 0xf0), (0x8c, 0x31), (0xcb, 0x8f)].map(|(top, low)| mix(top, low, down));
+                // Coverage of the rounded corner, then the dark glyph on top.
+                let side = |v: u32| (n as f32 / 2.0 - (v as f32 + 0.5 - n as f32 / 2.0).abs()).min(n as f32 * 0.28);
+                let radius = n as f32 * 0.28;
+                let edge = radius - (radius - side(x)).hypot(radius - side(y));
+                let alpha = ((edge + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+                let t = ink[(y * n + x) as usize] >> 8 & 255;
+                images.extend([mix(b, 0x10, t) as u8, mix(g, 0, t) as u8, mix(r, 0x1c, t) as u8, alpha]);
+            }
+        }
+        images.extend(vec![0; (n.div_ceil(32) * 4 * n) as usize]);
+        head.extend([n as u8, n as u8, 0, 0, 1, 0, 32, 0]);
+        head.extend(((6 + 16 * SIZES.len() + images.len() - start) as u32).to_le_bytes());
+        head.extend((start as u32).to_le_bytes());
+    }
+    [head, images].concat()
 }
 
 /// The piece as it looks on a 1920 x 1080 monitor, scaled down.

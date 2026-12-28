@@ -34,6 +34,23 @@ Keep `synxengine.exe` and `synxengine-settings.exe` in the same folder.
 - `synxengine-settings.exe` is the gallery, made with [Rune](https://github.com/anomalyco/rune). It
   runs only while it is open, and draws on the CPU, so it loads no graphics driver.
 
+## Size and cost
+
+Measured on 2026-12-28 with an i9-14900KS and Windows 11, at 15 frames per second on a 1920 x 1080
+and a 1080 x 1920 monitor, both playing.
+
+| | |
+|---|---|
+| `synxengine.exe`, with all 734 pieces inside | 2.6 MB |
+| `synxengine-settings.exe`, mostly the UI framework | 18.0 MB |
+| Memory of the wallpaper (private working set) | 3.5 to 6.9 MB |
+| CPU, calm scene (Acropolis Hill Dusk) | 0.4% of one core |
+| CPU, busy piece (Digital Rain) | 12% of one core |
+| Memory of the gallery while it is open | 33 MB |
+
+The original pieces are 4.3 MB of JavaScript. They pack to 0.9 MB. More density and more frames per
+second cost more CPU.
+
 ## Layout
 
 | Folder | What it holds |

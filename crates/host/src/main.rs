@@ -7,7 +7,7 @@ mod desktop;
 mod player;
 
 use common::{
-    HOST_CLASS, MSG_RECORDED, MSG_RELOAD, autostart,
+    HOST_CLASS, ICON, MSG_RECORDED, MSG_RELOAD, autostart,
     config::{Config, Fit, cache_dir, early_path, reel_path},
     monitor::{Monitor, monitors, wide},
     reel::Reel,
@@ -18,15 +18,22 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     env, fs,
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     ptr::{null, null_mut},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
+    System::{
+        LibraryLoader::GetModuleHandleW, Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE,
+        Threading::*,
+    },
     UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
 };
 use windows_sys::w;
@@ -45,6 +52,11 @@ const PAUSE: usize = 3;
 const AUTOSTART: usize = 4;
 const QUIT: usize = 5;
 const CACHE_LIMIT: u64 = 64 << 20;
+const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+/// The recordings being made, and a number that grows when they are no longer wanted.
+static RECORDERS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+static WANTED: AtomicUsize = AtomicUsize::new(0);
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -67,6 +79,25 @@ fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str, style: &str) -> O
     let want = engine::Want { w, h, fit, style, max_fps, budget: Duration::from_secs(8) };
     let early = early_path(&path);
     fs::create_dir_all(cache_dir()).ok()?;
+    // The gallery and the wallpaper may want the same recording. One makes it, the other waits.
+    // Windows lets go of the lock when its owner ends, also when it was killed.
+    let _lock = loop {
+        let lock = path.with_extension("lock");
+        let open = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(lock);
+        if path.exists() {
+            return Some(());
+        }
+        match open {
+            Ok(file) => break file,
+            Err(_) => std::thread::sleep(Duration::from_millis(40)),
+        }
+    };
     trim_cache();
     let library = engine::Library::unpack(LIBRARY)?;
     let reel = engine::record(&library, piece, &want, |reel| {
@@ -165,8 +196,18 @@ fn run() {
         RegisterClassW(&wc);
         // A hidden top-level window: message-only windows miss display and Explorer broadcasts.
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(),
-            null_mut(), null_mut(),
+            WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
         );
         let app = App {
             hwnd,
@@ -190,7 +231,7 @@ fn run() {
         }
         with(|a| {
             a.tray(NIM_ADD);
-            a.rebuild();
+            a.rebuild(true);
         });
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -202,7 +243,9 @@ fn run() {
 impl App {
     /// Make the windows match the monitors. Needed at start, on display changes and when
     /// Explorer restarts, because it owns the parent window.
-    fn rebuild(&mut self) {
+    ///
+    /// `hidden` is passed on to `load`.
+    fn rebuild(&mut self, hidden: bool) {
         let monitors = monitors();
         let same = self.players.iter().map(|p| &p.monitor).eq(&monitors);
         if !(same && self.players.iter().all(|p| unsafe { IsWindow(p.hwnd) } != 0)) {
@@ -212,7 +255,7 @@ impl App {
             }
         }
         self.watch();
-        self.load(false);
+        self.load(hidden);
     }
 
     fn reel_for(&self, m: &Monitor) -> PathBuf {
@@ -257,11 +300,12 @@ impl App {
             return;
         }
         let hwnd = self.hwnd as isize;
+        let wanted = WANTED.load(Ordering::Relaxed);
         std::thread::spawn(move || {
             for job in jobs {
-                let Ok(exe) = env::current_exe() else { return };
-                let quiet = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW;
-                _ = Command::new(exe).arg("--record").args(job).creation_flags(quiet).status();
+                if !run_recorder(job, wanted) {
+                    return;
+                }
                 unsafe { PostMessageW(hwnd as HWND, MSG_RECORDED, 0, 0) };
             }
         });
@@ -331,6 +375,31 @@ impl App {
     }
 }
 
+/// Record one reel in another process. Returns false when it was stopped because the settings
+/// changed again.
+fn run_recorder(job: [String; 6], wanted: usize) -> bool {
+    let quiet = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW;
+    let start = || Command::new(env::current_exe()?).arg("--record").args(job).creation_flags(quiet).spawn();
+    let id = {
+        let mut recorders = RECORDERS.lock().unwrap();
+        if wanted != WANTED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(child) = start() else { return false };
+        recorders.push(child);
+        recorders[recorders.len() - 1].id()
+    };
+    loop {
+        std::thread::sleep(Duration::from_millis(40));
+        let mut recorders = RECORDERS.lock().unwrap();
+        let Some(i) = recorders.iter().position(|c| c.id() == id) else { return false };
+        if !matches!(recorders[i].try_wait(), Ok(None)) {
+            _ = recorders.swap_remove(i).wait();
+            return true;
+        }
+    }
+}
+
 fn on_battery() -> bool {
     unsafe {
         let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
@@ -348,7 +417,7 @@ fn open_settings() {
 fn icon() -> HICON {
     unsafe {
         let n = GetSystemMetrics(SM_CXSMICON);
-        LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, n, n, LR_DEFAULTCOLOR)
+        LoadImageW(GetModuleHandleW(null()), ICON, IMAGE_ICON, n, n, LR_DEFAULTCOLOR)
     }
 }
 
@@ -388,12 +457,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if wp != WATCH {
                 unsafe { KillTimer(hwnd, wp) };
             }
-            with(if wp == RESIZED { App::rebuild } else { App::watch });
+            with(|a| if wp == RESIZED { a.rebuild(false) } else { a.watch() });
         }
         WM_DISPLAYCHANGE => unsafe { _ = SetTimer(hwnd, RESIZED, 700, None) },
         MSG_RECORDED => with(|a| a.load(false)),
         MSG_RELOAD => with(|a| {
             a.config = Config::load();
+            // Moving a slider asks for one recording after another. Only the last one counts.
+            WANTED.fetch_add(1, Ordering::Relaxed);
+            RECORDERS.lock().unwrap().drain(..).for_each(|mut child| _ = child.kill());
             a.asked.clear();
             a.load(true);
             a.watch();
@@ -444,7 +516,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             with(|a| {
                 a.tray(NIM_ADD);
-                a.rebuild();
+                a.rebuild(true);
             });
         }
     }

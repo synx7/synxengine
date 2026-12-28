@@ -27,7 +27,9 @@ pub fn encode(rgb: &[u32]) -> Vec<u8> {
         let upper = boxes[i].split_off(middle);
         boxes.push(upper);
     }
-    let mean = |b: &Vec<u32>| [0, 1, 2].map(|c| (b.iter().map(|&p| u32::from(channel(p, c))).sum::<u32>() / b.len() as u32) as u8);
+    let mean = |b: &Vec<u32>| {
+        [0, 1, 2].map(|c| (b.iter().map(|&p| u32::from(channel(p, c))).sum::<u32>() / b.len() as u32) as u8)
+    };
     let mut palette: Vec<[u8; 3]> = boxes.iter().filter(|b| !b.is_empty()).map(mean).collect();
     palette.sort_by_key(|p| p.iter().map(|&v| u32::from(v)).sum::<u32>());
     palette.resize(COLORS, [0; 3]);
@@ -47,8 +49,7 @@ const GROUP: usize = 32;
 pub fn pack_all(thumbs: &[Vec<u8>]) -> Vec<u8> {
     let groups: Vec<_> = thumbs.chunks(GROUP).map(|g| pack::pack(&g.concat())).collect();
     let sizes = groups.iter().map(|g| g.len() as u32);
-    let mut out: Vec<u8> =
-        std::iter::once(groups.len() as u32).chain(sizes).flat_map(u32::to_le_bytes).collect();
+    let mut out: Vec<u8> = std::iter::once(groups.len() as u32).chain(sizes).flat_map(u32::to_le_bytes).collect();
     groups.iter().for_each(|g| out.extend(g));
     out
 }

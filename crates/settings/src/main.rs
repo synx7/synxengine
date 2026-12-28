@@ -7,7 +7,7 @@ mod liquid;
 mod preview;
 
 use common::{
-    BG, HOST_CLASS, MSG_RELOAD, autostart,
+    BG, HOST_CLASS, ICON, MSG_RELOAD, autostart,
     config::{Config, Fit},
     monitor::{Monitor, monitors, wide},
     style::{Look, Style, clean_chars},
@@ -27,9 +27,12 @@ use std::{
     ptr::null,
     rc::Rc,
     sync::mpsc::{Sender, channel},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::*},
+};
 
 static INDEX: &str = include_str!("../../../assets/index.tsv");
 static THUMBS: &[u8] = include_bytes!("../../../assets/thumbs.bin");
@@ -47,6 +50,8 @@ const SIDE: f32 = 360.0;
 const COLUMNS: usize = 3;
 const CARD: (f32, f32) = (224.0, 126.0);
 const CARD_ROW: f32 = 172.0;
+/// Categories that show before "More" is pressed.
+const SHOWN: usize = 5;
 /// The space for the drawn monitors.
 const DESK: (f32, f32) = (SIDE - 36.0, 206.0);
 
@@ -73,10 +78,14 @@ struct State {
     /// Name and size of each category, largest first.
     categories: Vec<(&'static str, usize)>,
     category: Option<&'static str>,
+    /// Every category shows, not only the first few.
+    all_categories: bool,
     screens: Vec<Screen>,
     /// The monitor being changed, or none for all of them.
     target: Option<usize>,
     query: TextEdit,
+    /// The picture clicked last, to tell a double click.
+    clicked: Option<(&'static str, Instant)>,
     in_settings: bool,
     /// The side panel shows the finer settings of the look.
     adjusting: bool,
@@ -108,9 +117,11 @@ impl State {
             pieces,
             categories,
             category: None,
+            all_categories: false,
             screens: screens(),
             target: None,
             query: TextEdit::default(),
+            clicked: None,
             in_settings: false,
             adjusting: false,
             chars: TextEdit::new(saved.style.chars.as_str()),
@@ -147,6 +158,17 @@ impl State {
         self.preview();
     }
 
+    /// A click looks at a picture. A double click sets it as wallpaper.
+    fn click(&mut self, slug: &'static str) {
+        let double = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        let again = self.clicked.is_some_and(|(last, when)| last == slug && when.elapsed() < double);
+        self.choose(slug);
+        self.clicked = if again { None } else { Some((slug, Instant::now())) };
+        if again {
+            self.apply();
+        }
+    }
+
     /// Any piece from the ones listed.
     fn surprise(&mut self) {
         let found = self.found();
@@ -178,15 +200,14 @@ impl State {
         }
     }
 
-    /// Change the look. Like a piece, it is a draft until it is set as wallpaper.
-    fn restyle(&mut self, f: impl FnOnce(&mut Style)) {
-        f(&mut self.draft.style);
-        self.preview();
-    }
-
     fn apply(&mut self) {
         self.saved = self.draft.clone();
         self.save();
+    }
+
+    /// Looks take effect at once, on the desktop too.
+    fn restyle(&mut self, f: impl Fn(&mut Style)) {
+        self.change(|c| f(&mut c.style));
     }
 
     /// Settings take effect at once. A piece that is only being looked at stays a draft.
@@ -262,7 +283,7 @@ fn set_icon() {
         let window = FindWindowW(null(), wide(TITLE).as_ptr());
         for (kind, size) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let n = GetSystemMetrics(size);
-            let icon = LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, n, n, LR_DEFAULTCOLOR);
+            let icon = LoadImageW(GetModuleHandleW(null()), ICON, IMAGE_ICON, n, n, LR_DEFAULTCOLOR);
             PostMessageW(window, WM_SETICON, kind as usize, icon as isize);
         }
     }
@@ -292,7 +313,8 @@ fn header(s: &State, t: Theme) -> El {
         .child(text("@").font(TextStyle::new(16.0, 600.0)).color(t.on_primary));
     let logo = row().gap(10.0).center_y().child(mark).child(text("asciiwall").font(title(17.0)).color(t.fg));
     let tabs = ["Gallery", "Settings"].map(String::from);
-    let tabs = segments("tabs", "Page", &tabs, usize::from(s.in_settings), t, |s: &mut State, i| s.in_settings = i == 1);
+    let tabs =
+        segments("tabs", "Page", &tabs, usize::from(s.in_settings), t, |s: &mut State, i| s.in_settings = i == 1);
     let search = row().w(240.0).h(38.0).px(14.0).center_y().radius(12.0).fill(t.soft).border(1.0, t.line).child(
         text_input(&s.query, body(14.0))
             .key("query")
@@ -305,15 +327,7 @@ fn header(s: &State, t: Theme) -> El {
     );
     let side = || row().w(300.0).center_y();
     let right = if s.in_settings { side() } else { side().justify_end().child(search) };
-    row()
-        .w_full()
-        .h(HEADER)
-        .px(20.0)
-        .center_y()
-        .justify_between()
-        .child(side().child(logo))
-        .child(tabs)
-        .child(right)
+    row().w_full().h(HEADER).px(20.0).center_y().justify_between().child(side().child(logo)).child(tabs).child(right)
 }
 
 fn categories(s: &State, t: Theme) -> El {
@@ -334,13 +348,41 @@ fn categories(s: &State, t: Theme) -> El {
             .radius(ROUND)
             .fill(if on { t.primary[1].alpha(0.28) } else { Color::TRANSPARENT })
             .hover(t.soft)
-            .on_press(move |s: &mut State| s.category = name)
+            .on_press(move |s: &mut State| (s.category, s.all_categories) = (name, false))
             .child(text(label).font(LABEL).color(if on { t.fg } else { t.muted }))
             .child(text(count.to_string()).font(MONO).color(if on { t.tint } else { t.faint }))
     };
+    // Nothing here scrolls sideways, because a mouse wheel cannot. Closed, one line holds the
+    // largest categories and always the chosen one.
+    let mut names = s.categories.clone();
+    if !s.all_categories {
+        if let Some(at) = names.iter().position(|c| Some(c.0) == s.category)
+            && at >= SHOWN
+        {
+            names.swap(at, SHOWN - 1);
+        }
+        names.truncate(SHOWN);
+    }
+    let more = row()
+        .key("more")
+        .role("button")
+        .label("All categories")
+        .checked(s.all_categories)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.tint)
+        .h(32.0)
+        .px(12.0)
+        .center()
+        .radius(ROUND)
+        .border(1.0, t.line)
+        .hover(t.soft)
+        .on_press(|s: &mut State| s.all_categories = !s.all_categories)
+        .child(text(if s.all_categories { "Less" } else { "More" }).font(LABEL).color(t.fg));
     let all = chip(None, s.pieces.len());
-    let chips = s.categories.iter().fold(row().child(all), |r, &(name, n)| r.child(chip(Some(name), n)));
-    row().key("categories").w_full().h(34.0).scroll_x().child(chips)
+    let chips = names
+        .into_iter()
+        .fold(row().w_full().flex_wrap().gap(4.0).child(all), |r, (name, n)| r.child(chip(Some(name), n)));
+    chips.child(more)
 }
 
 /// How wallpapers are drawn: halftone dots, characters, digits and so on.
@@ -371,7 +413,6 @@ fn looks(s: &State, t: Theme) -> El {
         }
         chip.child(text(label).font(LABEL).color(if on { t.fg } else { t.muted }))
     };
-    let chips = Look::ALL.into_iter().fold(row().gap(6.0), |r, l| r.child(chip(l)));
     let adjust = row()
         .key("adjust")
         .role("button")
@@ -388,14 +429,7 @@ fn looks(s: &State, t: Theme) -> El {
         .hover(t.soft)
         .on_press(|s: &mut State| s.adjusting = !s.adjusting)
         .child(text("Adjust").font(LABEL).color(t.fg));
-    row()
-        .w_full()
-        .h(34.0)
-        .gap(10.0)
-        .center_y()
-        .child(text("Look").font(LABEL).color(t.faint))
-        .child(row().key("looks").grow(1.0).min_w(0.0).scroll_x().child(chips))
-        .child(adjust)
+    Look::ALL.into_iter().fold(row().w_full().flex_wrap().gap(6.0), |r, l| r.child(chip(l))).child(adjust)
 }
 
 /// The finer settings of the look, in the side panel.
@@ -407,11 +441,11 @@ fn adjustments(s: &State, t: Theme) -> El {
     };
     let amount = |key: &'static str, name: &'static str, value: u32, range: Range, set: fn(&mut Style, u32)| {
         let held = s.held == Some(key);
-        let control = slider(key, name, value, range, 150.0, held, t, move |s: &mut State, v, held| {
+        let control = slider(key, name, value, range, held, t, move |s: &mut State, v, held| {
             s.held = held.then_some(key);
             set(&mut s.draft.style, v);
             if !held {
-                s.preview();
+                s.restyle(|style| set(style, v));
             }
         });
         let number = row().w(38.0).justify_end().child(text(format!("{value}%")).font(MONO).color(t.faint));
@@ -431,7 +465,7 @@ fn adjustments(s: &State, t: Theme) -> El {
             .on_edit(|s: &mut State| &mut s.chars)
             .on_input_change(|s: &mut State, _| {
                 let chars = clean_chars(&s.chars.text);
-                s.restyle(|style| style.chars = chars);
+                s.restyle(|style| style.chars = chars.clone());
             }),
     );
     let reset = row()
@@ -450,11 +484,32 @@ fn adjustments(s: &State, t: Theme) -> El {
     col()
         .w_full()
         .gap(2.0)
-        .child(row().w_full().justify_between().center_y().child(text("Adjust the look").font(title(18.0)).color(t.fg)).child(reset))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text("Adjust the look").font(title(18.0)).color(t.fg))
+                .child(reset),
+        )
         .child(el().h(6.0))
-        .child(amount("contrast", "Contrast", style.contrast, Range { min: 0, max: 100, step: 5 }, |s, v| s.contrast = v))
-        .child(amount("dot", "Dot size", style.dot_size, Range { min: 15, max: 140, step: 5 }, |s, v| s.dot_size = v))
-        .child(amount("density", "Density", style.density, Range { min: 40, max: 250, step: 10 }, |s, v| s.density = v))
+        .child(amount(
+            "contrast",
+            "Contrast",
+            style.contrast,
+            Range { min: 0, max: 100, step: 5, width: 150.0 },
+            |s, v| s.contrast = v,
+        ))
+        .child(amount("dot", "Dot size", style.dot_size, Range { min: 15, max: 140, step: 5, width: 150.0 }, |s, v| {
+            s.dot_size = v
+        }))
+        .child(amount(
+            "density",
+            "Density",
+            style.density,
+            Range { min: 50, max: 300, step: 10, width: 150.0 },
+            |s, v| s.density = v,
+        ))
         .child(line("Your characters", chars))
         .child(line(
             "One colour",
@@ -499,7 +554,7 @@ fn card(s: &State, index: usize, t: Theme) -> El {
         .focus_ring(2.0, 2.0, t.tint)
         .w(CARD.0)
         .gap(9.0)
-        .on_press(move |s: &mut State| s.choose(slug))
+        .on_press(move |s: &mut State| s.click(slug))
         .child(picture)
         .child(text(p.name).font(body(13.0)).color(if chosen { t.fg } else { t.muted }).truncate())
 }
@@ -518,7 +573,10 @@ fn gallery(s: &State, t: Theme) -> El {
         },
     );
     let grid = if empty {
-        el().w_full().grow(1.0).center().child(text("No wallpaper matches that search.").font(body(14.0)).color(t.faint))
+        el().w_full()
+            .grow(1.0)
+            .center()
+            .child(text("No wallpaper matches that search.").font(body(14.0)).color(t.faint))
     } else {
         col().key("grid").w_full().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).child(rows)
     };
@@ -613,9 +671,9 @@ fn settings(s: &State, t: Theme) -> El {
     let fit = segments("fit", "Picture fit", &names, chosen, t, |s: &mut State, i| {
         s.change(|c| c.fit = Fit::ALL[i]);
     });
-    let range = Range { min: 5, max: 30, step: 5 };
+    let range = Range { min: 5, max: 30, step: 5, width: 200.0 };
     let rate = s.draft.max_fps;
-    let fps = slider("fps", "Frames per second", rate, range, 200.0, s.held == Some("fps"), t, |s: &mut State, v, held| {
+    let fps = slider("fps", "Frames per second", rate, range, s.held == Some("fps"), t, |s: &mut State, v, held| {
         (s.draft.max_fps, s.held) = (v, held.then_some("fps"));
         if !held {
             s.change(|c| c.max_fps = v);
@@ -635,7 +693,12 @@ fn settings(s: &State, t: Theme) -> El {
         .gap(12.0)
         .child(text("Settings").font(title(28.0)).color(t.fg))
         .child(el().h(4.0))
-        .child(setting("Picture fit", "Auto re-arranges scenes for each monitor. Fill crops. Whole adds a border.", fit, t))
+        .child(setting(
+            "Picture fit",
+            "Auto re-arranges scenes for each monitor. Fill crops. Whole adds a border.",
+            fit,
+            t,
+        ))
         .child(setting("Frames per second", "Lower uses less power.", fps, t))
         .child(setting("Pause on battery", "Holds the picture still while a laptop is unplugged.", battery, t))
         .child(setting("Start with Windows", "Shows your wallpaper after you sign in.", start, t));
@@ -658,12 +721,25 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(page)
 }
 
+/// Two galleries would each keep their own settings and overwrite those of the other.
+fn already_open() -> bool {
+    unsafe {
+        let window = FindWindowW(null(), wide(TITLE).as_ptr());
+        if window.is_null() {
+            return false;
+        }
+        ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
+        SetForegroundWindow(window);
+        true
+    }
+}
+
 fn main() {
-    let spec = AppSpec {
-        families: ("Inter", "Geist Mono"),
-        fonts: FONTS,
-        ..AppSpec::new(TITLE, WINDOW, State::new, view)
-    };
+    if already_open() {
+        return;
+    }
+    let spec =
+        AppSpec { families: ("Inter", "Geist Mono"), fonts: FONTS, ..AppSpec::new(TITLE, WINDOW, State::new, view) };
     let mut options = WindowOptions::default();
     options.resizable = false;
     App::new(spec)

@@ -72,7 +72,12 @@ pub fn segments<S: 'static>(
     let w = widths[selected];
     let blob = |name: &'static str, left: f32, width: f32, inset: f32, s: Spring| {
         let height = 32.0 - inset * 2.0;
-        el().key(name).size(width, height).radius(ROUND).gradient(t.primary[0], t.primary[1]).absolute(left, 4.0 + inset).motion(s)
+        el().key(name)
+            .size(width, height)
+            .radius(ROUND)
+            .gradient(t.primary[0], t.primary[1])
+            .absolute(left, 4.0 + inset)
+            .motion(s)
     };
     let mut track = row()
         .key(key)
@@ -153,16 +158,17 @@ pub struct Range {
     pub min: u32,
     pub max: u32,
     pub step: u32,
+    /// Length of the line, in points.
+    pub width: f32,
 }
 
-/// A value on a line, `width` points wide. While it is dragged, a bubble with the value rises
+/// A value on a line. While it is dragged, a bubble with the value rises
 /// out of the thumb.
 pub fn slider<S: 'static>(
     key: &'static str,
     label: &'static str,
     value: u32,
     range: Range,
-    width: f32,
     dragging: bool,
     t: Theme,
     set: impl Fn(&mut S, u32, bool) + Clone + 'static,
@@ -170,11 +176,16 @@ pub fn slider<S: 'static>(
     const THUMB: f32 = 22.0;
     const HIT: f32 = 32.0;
     const RISE: f32 = 40.0;
-    let Range { min, max, step } = range;
+    let Range { min, max, step, width } = range;
     let share = (value.clamp(min, max) - min) as f32 / (max - min) as f32;
     let x = THUMB / 2.0 + share * (width - THUMB);
     let round = |name: &'static str, w: f32, h: f32, cy: f32, s: Spring| {
-        el().key(name).size(w, h).radius(ROUND).gradient(t.primary[0], t.primary[1]).absolute(x - w / 2.0, cy - h / 2.0).motion(s)
+        el().key(name)
+            .size(w, h)
+            .radius(ROUND)
+            .gradient(t.primary[0], t.primary[1])
+            .absolute(x - w / 2.0, cy - h / 2.0)
+            .motion(s)
     };
     let (mid, up) = (HIT / 2.0, if dragging { RISE } else { 0.0 });
     let rise = spring(420.0, 24.0, 0.7);
@@ -206,7 +217,14 @@ pub fn slider<S: 'static>(
             true
         })
         .child(el().size(width, 8.0).radius(ROUND).fill(t.track).absolute(0.0, mid - 4.0))
-        .child(el().key("fill").size(x, 8.0).radius(ROUND).gradient(t.primary[0], t.primary[1]).absolute(0.0, mid - 4.0).motion(spring(900.0, 56.0, 0.6)))
+        .child(
+            el().key("fill")
+                .size(x, 8.0)
+                .radius(ROUND)
+                .gradient(t.primary[0], t.primary[1])
+                .absolute(0.0, mid - 4.0)
+                .motion(spring(900.0, 56.0, 0.6)),
+        )
         .child(round("neck", 7.0, up.max(1.0), mid - up / 2.0, rise))
         .child(bubble)
         .child(round("trail", THUMB * 0.62, THUMB * 0.62, mid, spring(260.0, 26.0, 1.0)))

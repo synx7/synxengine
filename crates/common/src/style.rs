@@ -75,7 +75,8 @@ pub struct Style {
     pub chars: String,
     /// 0 to 100.
     pub contrast: u32,
-    /// Largest dot and dots per cell, in the percentages of the original site.
+    /// Largest dot and dots per cell, in the percentages of the original site. That site draws
+    /// 131% by default, which is coarse on a whole monitor.
     pub dot_size: u32,
     pub density: u32,
     pub one_color: bool,
@@ -92,7 +93,7 @@ impl Default for Style {
             chars: String::new(),
             contrast: 0,
             dot_size: 51,
-            density: 131,
+            density: 200,
             one_color: false,
             restyle_text: false,
             speed: 100,
@@ -121,7 +122,7 @@ impl Style {
             chars: clean_chars(&String::from_utf8(bytes.collect::<Option<_>>()?).ok()?),
             contrast: number(contrast, 0, 100)?,
             dot_size: number(dot_size, 15, 140)?,
-            density: number(density, 40, 250)?,
+            density: number(density, 50, 300)?,
             one_color: one_color == "1",
             restyle_text: restyle_text == "1",
             speed: number(speed, 25, 400)?,

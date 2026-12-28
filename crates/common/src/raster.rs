@@ -134,6 +134,16 @@ fn drawn(glyph: u32, w: usize, h: usize) -> Option<Vec<u8>> {
         0x2581..=0x2588 => sample(w, h, |_, y| y >= 1.0 - (glyph - 0x2580) as f32 / 8.0),
         0x2589..=0x258f => sample(w, h, |x, _| x < (0x2590 - glyph) as f32 / 8.0),
         0x2590 => sample(w, h, |x, _| x >= 0.5),
+        // Light, medium and dark shade. The font draws nothing for these in small cells.
+        0x2591..=0x2593 => {
+            let unit = (w / 8).max(1);
+            let on = |x: usize, y: usize| match glyph {
+                0x2591 => y.is_multiple_of(2) && x.is_multiple_of(2),
+                0x2592 => (x + y).is_multiple_of(2),
+                _ => y % 2 == 1 || (x + y / 2) % 2 == 1,
+            };
+            (0..w * h).map(|i| if on(i % w / unit, i / w / unit) { STEPS as u8 } else { 0 }).collect()
+        }
         0x2594 => sample(w, h, |_, y| y < 0.125),
         0x2595 => sample(w, h, |x, _| x >= 0.875),
         0x2596..=0x259f => {
@@ -206,7 +216,7 @@ impl Font {
             SelectObject(dc, bitmap);
             SetTextColor(dc, 0xffffff);
             SetBkMode(dc, TRANSPARENT as i32);
-            Font { dc, bitmap, bits: bits.cast(), text: make(full.min(h as f32 / 0.95)), lines: make(full), w, h }
+            Font { dc, bitmap, bits: bits.cast(), text: make(full.min(h as f32 / 0.97)), lines: make(full), w, h }
         }
     }
 
@@ -221,7 +231,17 @@ impl Font {
             SelectObject(self.dc, if lines { self.lines } else { self.text });
             let mut size = std::mem::zeroed();
             GetTextExtentPoint32W(self.dc, s.as_ptr(), s.len() as i32, &mut size);
-            let (x, y) = ((self.w as i32 - size.cx) / 2, (self.h as i32 - size.cy) / 2);
+            let x = (self.w as i32 - size.cx) / 2;
+            // Lines meet the cells above and below, so they are centred. Text stands on a baseline
+            // that leaves just enough room for descenders and brackets.
+            let y = if lines {
+                (self.h as i32 - size.cy) / 2
+            } else {
+                let mut m = std::mem::zeroed();
+                GetTextMetricsW(self.dc, &mut m);
+                let em = m.tmHeight - m.tmInternalLeading;
+                self.h as i32 - (em as f32 * 0.21).round() as i32 - m.tmAscent
+            };
             TextOutW(self.dc, x, y, s.as_ptr(), s.len() as i32);
             GdiFlush();
             px.iter().map(|p| ((((p >> 8) & 255) * STEPS + 127) / 255) as u8).collect()
@@ -260,12 +280,30 @@ mod tests {
         assert_eq!(ink(' ' as u32), 0.0);
         assert_eq!(ink('█' as u32), 1.0);
         assert!((ink('▄' as u32) - 0.5).abs() < 0.01);
+        for (shade, share) in [('░', 0.25), ('▒', 0.5), ('▓', 0.75)] {
+            assert!((ink(shade.into()) - share).abs() < 0.04, "{shade} covers {}", ink(shade.into()));
+        }
         assert!((ink('▟' as u32) - 0.75).abs() < 0.01);
         assert!((ink('▘' as u32) - 0.25).abs() < 0.01);
         assert!(ink(DOT + 20) < ink(DOT + 60) && ink(DOT + 60) < ink(SQUARE + 60));
         assert!((ink(DOT + 100) - 0.785).abs() < 0.01 && ink(SQUARE + 100) == 1.0);
         assert!(ink('⣿' as u32) > ink('⠁' as u32) * 7.0);
         assert!((0.05..0.6).contains(&ink('W' as u32)), "Consolas draws text");
+    }
+
+    /// A character that comes out empty leaves holes in the picture.
+    #[test]
+    fn every_look_draws_all_its_characters_at_every_size() {
+        for chars in crate::style::Look::ALL.into_iter().filter_map(|l| l.chars()) {
+            for w in 5..=40 {
+                let cell = [w, (w as f32 / 0.602).round() as u32];
+                for c in chars.chars() {
+                    let r = Raster::new(&[Tile { glyph: c.into(), rgb: 0xffffff }], cell);
+                    let ink = r.masks.iter().map(|&m| u32::from(m)).sum::<u32>();
+                    assert!(ink > 0, "{c} is empty in a cell of {cell:?}");
+                }
+            }
+        }
     }
 
     #[test]

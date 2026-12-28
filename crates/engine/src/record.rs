@@ -20,6 +20,8 @@ use std::{
 const CELL_W: f64 = 0.602;
 /// Dot radii as a share of the dot pitch at normal size, from upstream `SIZES`.
 const RADII: [f64; 4] = [0.0786, 0.1965, 0.334, 0.5187];
+/// The density upstream draws with, in percent.
+const NORMAL_DENSITY: f64 = 131.0;
 /// Upstream `gamma` at no contrast, and what full contrast adds.
 const GAMMA: (f64, f64) = (0.35, 0.8);
 /// Start late enough that pieces which build up from nothing are under way.
@@ -78,6 +80,12 @@ fn open<'a>(lib: &'a Library, slug: &str, want: &Want) -> Result<Setup<'a>, Stri
             layout = layout.sampled(&shape, want);
             Pen::Sampled(shape)
         }
+        // A piece that keeps its own grid would ignore the density, so its shading gets a new one.
+        (None, Some(ramp)) if layout.regrid.is_none() && (style.restyle_text || mostly_shading(&piece)) => {
+            let shape = Shape::Ramp(ramp);
+            layout = layout.sampled(&shape, want);
+            Pen::Sampled(shape)
+        }
         (None, Some(ramp)) => Pen::Ramp(ramp),
         _ => Pen::Cells,
     };
@@ -118,7 +126,7 @@ pub fn still(lib: &Library, slug: &str, want: &Want) -> Result<Reel, String> {
 }
 
 /// Aim for loops of at most this many bytes.
-const LARGEST: usize = 1 << 20;
+const LARGEST: usize = 3 << 19;
 /// Frames each thread draws before it asks for more work.
 const BLOCK: usize = 12;
 
@@ -352,9 +360,9 @@ impl Layout {
         let (w, h) = (f64::from(want.w), f64::from(want.h));
         let (pc, pr) = (probe.cols as f64, probe.rows as f64);
         if want.fit == Fit::Auto && scene {
-            // Same number of cells as the original, in the shape of this monitor.
-            let largest = w.min(h) / 40.0;
-            let cw = (w * h * CELL_W / (pc * pr)).sqrt().min(largest).round().max(4.0);
+            // At normal density as many cells as the original, in the shape of this monitor.
+            let normal = (w * h * CELL_W / (pc * pr)).sqrt().min(w.min(h) / 40.0);
+            let cw = (normal * NORMAL_DENSITY / f64::from(want.style.density)).round().max(5.0);
             let ch = (cw / CELL_W).round();
             let size = ((w / cw).ceil() as usize, (h / ch).ceil() as usize);
             if fills_out(lib, slug, probe, size)? {
@@ -384,10 +392,7 @@ impl Layout {
             origin: [ox, oy],
             regrid,
             crop: (cx, cy),
-            source: [
-                (f64::from(ox) - cx as f64 * cell[0], cell[0]),
-                (f64::from(oy) - cy as f64 * cell[1], cell[1]),
-            ],
+            source: [(f64::from(ox) - cx as f64 * cell[0], cell[0]), (f64::from(oy) - cy as f64 * cell[1], cell[1])],
         }
     }
 
@@ -405,7 +410,9 @@ impl Layout {
         let (w, h) = (f64::from(want.w), f64::from(want.h));
         // Heavy crops would make dots huge. The picture is resampled, so cap their size instead.
         let cell = self.source[0].1.min(w.min(h) / 92.0);
-        let pitch = |per_cell: f64, least: f64| (cell / (per_cell * f64::from(want.style.density) / 131.0)).round().max(least);
+        let pitch = |per_cell: f64, least: f64| {
+            (cell / (per_cell * f64::from(want.style.density) / NORMAL_DENSITY)).round().max(least)
+        };
         let size = match shape {
             Shape::Dots | Shape::Squares => [pitch(1.31, 3.0); 2],
             Shape::Dither => [pitch(2.0, 2.0); 2],
@@ -452,8 +459,7 @@ impl Layout {
     fn sample(&self, p: &Piece, shape: &Shape, style: &Style, sheet: &mut Sheet) -> Vec<u16> {
         let mut known = HashMap::new();
         let mut light = |g: u32, k: u32| *known.entry((g, k)).or_insert_with(|| ink(g) * luma(sheet.palette_rgb(k)));
-        let light: Vec<f64> =
-            p.ch.iter().zip(&p.co).map(|(&g, &k)| if g == 32 { -1.0 } else { light(g, k) }).collect();
+        let light: Vec<f64> = p.ch.iter().zip(&p.co).map(|(&g, &k)| if g == 32 { -1.0 } else { light(g, k) }).collect();
         let (low, high) = spread(&light);
         let curve = 1.1 * gamma(style) / GAMMA.0;
         let mut colors = HashMap::new();
@@ -538,7 +544,8 @@ fn shading(p: &Piece) -> impl Fn(u32) -> bool {
 
 fn mostly_shading(p: &Piece) -> bool {
     let shade = shading(p);
-    let (inked, shaded) = p.ch.iter().filter(|&&g| g != 32).fold((0, 0), |(n, s), &g| (n + 1, s + usize::from(shade(g))));
+    let (inked, shaded) =
+        p.ch.iter().filter(|&&g| g != 32).fold((0, 0), |(n, s), &g| (n + 1, s + usize::from(shade(g))));
     shaded * 4 >= inked
 }
 
@@ -616,33 +623,35 @@ fn spread(light: &[f64]) -> (f64, f64) {
     (low, percentile(0.985).max(low + 1e-4))
 }
 
-/// Share of inked cells in each block of a coarse map laid over the grid.
-fn density(p: &Piece) -> [f64; 24] {
-    let (mut ink, mut all) = ([0.0; 24], [0.0f64; 24]);
-    for (i, &g) in p.ch.iter().enumerate() {
-        let b = (i / p.cols * 4 / p.rows) * 6 + i % p.cols * 6 / p.cols;
-        all[b] += 1.0;
-        ink[b] += f64::from(u8::from(g != 32));
+/// How much light falls on each part of a piece from top to bottom, then from left to right.
+/// It is a sum over the frames given, so moving and random detail evens out.
+fn light_profile(p: &mut Piece, times: &[f64]) -> Result<[f64; 10], String> {
+    const ROWS: usize = 4;
+    let palette = p.palette();
+    let mut known = HashMap::new();
+    let mut light = [0.0; 10];
+    for &t in times {
+        p.draw(t)?;
+        for (i, (&g, &k)) in p.ch.iter().zip(&p.co).enumerate() {
+            let v = *known
+                .entry((g, k))
+                .or_insert_with(|| if g == 32 { 0.0 } else { ink(g) * luma(palette.get(&k).copied().unwrap_or(INK)) });
+            light[i / p.cols * ROWS / p.rows] += v;
+            light[ROWS + i % p.cols * (10 - ROWS) / p.cols] += v;
+        }
     }
-    std::array::from_fn(|i| ink[i] / all[i].max(1.0))
+    Ok(light.map(|v| v / p.ch.len() as f64))
 }
 
 /// Does the piece draw the same composition at another grid size? Many read their size from
-/// `meta` and do. Others have fixed positions and would leave part of the monitor empty.
+/// `meta` and do. Others have fixed positions, and would sit in a corner of the monitor.
 fn fills_out(lib: &Library, slug: &str, probe: &mut Piece, size: (usize, usize)) -> Result<bool, String> {
+    let times = [0.0, 1.3, 2.9, 4.7, 7.9, 11.3].map(|t| START + t);
     let Ok(mut other) = Piece::load(lib, slug, Some(size)) else { return Ok(false) };
-    for t in [START, START + 4.7, START + 11.3] {
-        probe.draw(t)?;
-        if other.draw(t).is_err() {
-            return Ok(false);
-        }
-        let (a, b) = (density(probe), density(&other));
-        let off: f64 = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum();
-        if off > a.iter().sum::<f64>() * 0.35 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let own = light_profile(probe, &times)?;
+    let Ok(new) = light_profile(&mut other, &times) else { return Ok(false) };
+    let off: f64 = own.iter().zip(&new).map(|(a, b)| (a - b).abs()).sum();
+    Ok(off <= own.iter().sum::<f64>() * 0.4)
 }
 
 /// Full-bleed art can be cropped. Art with empty space around it must stay whole.

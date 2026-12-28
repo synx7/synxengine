@@ -49,7 +49,18 @@ impl Player {
             let mut p = POINT { x, y };
             ScreenToClient(layer.parent, &mut p);
             let hwnd = CreateWindowExW(
-                ex, CLASS, null_mut(), WS_CHILD, p.x, p.y, w, h, layer.parent, null_mut(), null_mut(), null_mut(),
+                ex,
+                CLASS,
+                null_mut(),
+                WS_CHILD,
+                p.x,
+                p.y,
+                w,
+                h,
+                layer.parent,
+                null_mut(),
+                null_mut(),
+                null_mut(),
             );
             if hwnd.is_null() {
                 return None;

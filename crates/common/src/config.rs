@@ -1,6 +1,10 @@
 //! Settings as `key=value` lines in `%APPDATA%\asciiwall\config.txt`.
 use crate::style::Style;
-use std::{collections::BTreeMap, env, fs, io, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Fit {

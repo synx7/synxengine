@@ -1,7 +1,7 @@
 //! A reel is one recorded loop: a full first frame, then only the cells that change.
 //! Playing one costs a few varint reads and small blits per frame, and no script engine.
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAGIC: &[u8; 4] = b"AWR1";
 
 /// What one cell shows: a code point (or `DOT` + level) in a colour.
@@ -134,7 +134,7 @@ impl Reel {
             .map(|i| Some(Tile { glyph: word(40 + i * 8)?, rgb: word(44 + i * 8)? }))
             .collect::<Option<Vec<_>>>()?;
         let (at, cells) = (40 + n * 8, (cols * rows) as usize);
-        let first = b.get(at..at + cells * 2)?.chunks_exact(2);
+        let first = b.get(at..at + cells * 2)?.as_chunks::<2>().0;
         let r = Reel {
             fps: h[0],
             cols,
@@ -143,7 +143,7 @@ impl Reel {
             origin: [h[5] as i32, h[6] as i32],
             tiles,
             frames: h[7],
-            first: first.map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
+            first: first.iter().map(|&c| u16::from_le_bytes(c)).collect(),
             deltas: b[at + cells * 2..].to_vec(),
         };
         // Play it once: every tile must exist, and the last delta must return to the first frame.

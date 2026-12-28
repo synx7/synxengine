@@ -5,7 +5,14 @@
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
 //! - `sheet <w>x<h> <out.bmp> <style> <piece>...` draws how pieces look on such a monitor. A style
 //!   is written as in the config file, for example `dots.0.51.131.0.0.100.`.
-use common::{BG, config::Fit, raster::Raster, reel::{Reel, Tile}, style::Style, thumbs};
+use common::{
+    BG,
+    config::Fit,
+    raster::Raster,
+    reel::{Reel, Tile},
+    style::Style,
+    thumbs,
+};
 use engine::{Library, Piece, SCENES, Want, record, still};
 use std::{
     collections::HashMap,
@@ -205,7 +212,14 @@ fn record_all(size: &str, every: usize) -> Res<()> {
             s.spawn(|| {
                 while let Some(slug) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let clock = Instant::now();
-                    let want = Want { w, h, fit: Fit::Auto, style: Style::default(), max_fps: 15, budget: Duration::from_secs(8) };
+                    let want = Want {
+                        w,
+                        h,
+                        fit: Fit::Auto,
+                        style: Style::default(),
+                        max_fps: 15,
+                        budget: Duration::from_secs(8),
+                    };
                     let mut first = 0.0;
                     let made = record(&lib, slug, &want, |_| first = clock.elapsed().as_secs_f64()).and_then(|reel| {
                         let bytes = reel.to_bytes();
@@ -230,12 +244,25 @@ fn record_all(size: &str, every: usize) -> Res<()> {
     println!("seconds to record: median {:.1}, p90 {:.1}, slowest {:?}", ok[at(0.5)].0, ok[at(0.9)].0, ok[n - 1]);
     let mut first: Vec<f64> = ok.iter().map(|r| r.5).collect();
     first.sort_by(f64::total_cmp);
-    println!("seconds until it plays: median {:.2}, p90 {:.2}, slowest {:.2}", first[at(0.5)], first[at(0.9)], first[n - 1]);
+    println!(
+        "seconds until it plays: median {:.2}, p90 {:.2}, slowest {:.2}",
+        first[at(0.5)],
+        first[at(0.9)],
+        first[n - 1]
+    );
     println!("shortest loop: {:?} s", ok.iter().map(|r| r.2).min());
     ok.sort_by_key(|r| r.1);
     println!("reel KB: median {}, p90 {}, largest {:?}", ok[at(0.5)].1 / 1024, ok[at(0.9)].1 / 1024, ok[n - 1]);
-    if failed.is_empty() { Ok(()) } else { Err(failed.join("
-").into()) }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed
+            .join(
+                "
+",
+            )
+            .into())
+    }
 }
 
 /// Draw the first frame of each piece at monitor size, four times smaller, in a row.
@@ -267,7 +294,8 @@ fn sheet(size: &str, out: &str, style: &str, pieces: &[&str]) -> Res<()> {
         println!("{slug}: {}x{} cells of {:?} px, {} tiles", reel.cols, reel.rows, reel.cell, reel.tiles.len());
     }
     let mut bmp = b"BM".to_vec();
-    let head = [(54 + img.len() * 4) as u32, 0, 54, 40, sw as u32, (sh as u32).wrapping_neg(), 1 | 32 << 16, 0, 0, 0, 0, 0, 0];
+    let head =
+        [(54 + img.len() * 4) as u32, 0, 54, 40, sw as u32, (sh as u32).wrapping_neg(), 1 | 32 << 16, 0, 0, 0, 0, 0, 0];
     head.iter().for_each(|v| bmp.extend(v.to_le_bytes()));
     img.iter().for_each(|p| bmp.extend(p.to_le_bytes()));
     fs::write(out, bmp)?;

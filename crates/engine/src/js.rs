@@ -87,25 +87,12 @@ unsafe extern "C" {
     fn JS_GetGlobalObject(ctx: Context) -> Value;
     fn JS_NewObject(ctx: Context) -> Value;
     fn JS_NewObjectProtoClass(ctx: Context, proto: Value, id: u32) -> Value;
-    fn JS_NewCFunction2(
-        ctx: Context,
-        f: Native,
-        name: *const c_char,
-        args: c_int,
-        kind: c_int,
-        magic: c_int,
-    ) -> Value;
+    fn JS_NewCFunction2(ctx: Context, f: Native, name: *const c_char, args: c_int, kind: c_int, magic: c_int) -> Value;
     fn JS_SetConstructor(ctx: Context, f: Value, proto: Value) -> c_int;
     fn JS_GetPropertyStr(ctx: Context, v: Value, name: *const c_char) -> Value;
     fn JS_SetPropertyStr(ctx: Context, v: Value, name: *const c_char, to: Value) -> c_int;
     fn JS_GetProperty(ctx: Context, v: Value, atom: u32) -> Value;
-    fn JS_GetOwnPropertyNames(
-        ctx: Context,
-        list: *mut *mut Property,
-        len: *mut u32,
-        v: Value,
-        flags: c_int,
-    ) -> c_int;
+    fn JS_GetOwnPropertyNames(ctx: Context, list: *mut *mut Property, len: *mut u32, v: Value, flags: c_int) -> c_int;
     fn JS_FreePropertyEnum(ctx: Context, list: *mut Property, len: u32);
     fn JS_AtomToValue(ctx: Context, atom: u32) -> Value;
     fn JS_SetOpaque(v: Value, data: *mut c_void) -> c_int;
@@ -217,7 +204,13 @@ unsafe extern "C" fn js_fbm(ctx: Context, _: Value, argc: c_int, argv: *const Va
 unsafe extern "C" fn js_clamp(ctx: Context, _: Value, argc: c_int, argv: *const Value) -> Value {
     let a = Args { ctx, count: argc as usize, first: argv };
     let (v, low, high) = (a.num(0, f64::NAN), a.num(1, 0.0), a.num(2, 1.0));
-    float(if v < low { low } else if v > high { high } else { v })
+    float(if v < low {
+        low
+    } else if v > high {
+        high
+    } else {
+        v
+    })
 }
 
 /// Upstream `Grid`: a character and a colour key per cell, and a depth for `setZ`.
@@ -316,9 +309,9 @@ unsafe extern "C" fn grid_set_z(ctx: Context, this: Value, argc: c_int, argv: *c
     unsafe {
         on_grid(ctx, this, argc, argv, |g, a| {
             let z = a.num(2, f64::NAN);
-            // Written so that a depth that is not a number passes, as it does upstream.
+            // A depth that is not a number passes, as it does upstream.
             if let Some(i) = g.index(a.num(0, f64::NAN), a.num(1, f64::NAN))
-                && !(z <= f64::from(g.z[i]))
+                && (z.is_nan() || z > f64::from(g.z[i]))
             {
                 g.z[i] = z as f32;
                 g.ch[i] = a.char(3);
@@ -591,7 +584,7 @@ fn hex(s: &str) -> Option<u32> {
     let v = u32::from_str_radix(digits, 16).ok()?;
     match digits.len() {
         6 => Some(v),
-        3 => Some(((v >> 8) & 15) * 0x11_0000 | ((v >> 4) & 15) * 0x1100 | (v & 15) * 0x11),
+        3 => Some(((v >> 8) & 15) * 0x11_0000 + ((v >> 4) & 15) * 0x1100 + (v & 15) * 0x11),
         _ => None,
     }
 }

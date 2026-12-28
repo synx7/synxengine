@@ -76,14 +76,21 @@ fn main() {
 
 /// Record one reel into the cache. Runs in its own process.
 fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str, style: &str) -> Option<()> {
+    if !config::is_slug(piece) {
+        return None;
+    }
     let style = Style::parse(style)?;
     let (w, h, max_fps, fit) = (w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?, Fit::parse(fit)?);
+    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) || !(1..=60).contains(&max_fps) {
+        return None;
+    }
     let path = reel_path(piece, w, h, fit, &style, max_fps);
     let want = engine::Want { w, h, fit, style, max_fps, budget: Duration::from_secs(8) };
     let early = early_path(&path);
     fs::create_dir_all(cache_dir()).ok()?;
     // The gallery and the wallpaper may want the same recording. One makes it, the other waits.
     // Windows lets go of the lock when its owner ends, also when it was killed.
+    let lock_start = Instant::now();
     let _lock = loop {
         let lock = path.with_extension("lock");
         let open = fs::OpenOptions::new()
@@ -98,10 +105,17 @@ fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str, style: &str) -> O
         }
         match open {
             Ok(file) => break file,
-            Err(_) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 5)) && lock_start.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(40))
+            }
+            Err(_) => return None,
         }
     };
     trim_cache();
+    if common::project::is_project(piece) {
+        let project = common::project::Project::load(piece)?;
+        return store(&path, &project.render(w, h, fit, max_fps));
+    }
     let library = engine::Library::unpack(LIBRARY)?;
     let reel = engine::record(&library, piece, &want, |reel| {
         if store(&early, &reel).is_some() {
@@ -150,6 +164,7 @@ fn shuffle(timed: bool) {
     if pieces.is_empty() {
         let Some(library) = engine::Library::unpack(LIBRARY) else { return };
         pieces = library.pieces();
+        pieces.extend(common::project::list().into_iter().map(|(id, _)| id));
     }
     pieces.retain(|p| *p != c.piece);
     if pieces.is_empty() {

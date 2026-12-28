@@ -161,6 +161,9 @@ pub fn cache_dir() -> PathBuf {
 
 /// Where the recording of a piece for one monitor size lives.
 pub fn reel_path(piece: &str, w: u32, h: u32, fit: Fit, style: &Style, max_fps: u32) -> PathBuf {
+    if crate::project::is_project(piece) {
+        return cache_dir().join(format!("{piece}-{w}x{h}-{}-{max_fps}.v{}", fit.name(), crate::reel::VERSION));
+    }
     let name = format!("{piece}-{w}x{h}-{}-{max_fps}-{}.v{}", fit.name(), style.key(), crate::reel::VERSION);
     cache_dir().join(name)
 }

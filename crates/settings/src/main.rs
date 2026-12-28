@@ -3,13 +3,17 @@
 //! controls devl.dev.
 #![windows_subsystem = "windows"]
 mod backdrop;
+mod canvas;
+mod editor;
 mod liquid;
+mod photo;
 mod preview;
 
 use common::{
     BG, HOST_CLASS, ICON, MSG_RELOAD, autostart,
     config::{self, Config, Fit},
     monitor::{Monitor, monitors, wide},
+    project,
     style::{Look, Style, clean_chars},
     thumbs::{self, Thumbs},
 };
@@ -20,6 +24,7 @@ use rune::{
     WindowOptions, col, el, row, text, text_input,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     env,
@@ -57,16 +62,31 @@ const CARD_ROW: f32 = 172.0;
 const SHOWN: usize = 4;
 /// The category of pieces the user marked.
 const FAVORITES: &str = "Favourites";
+const MINE: &str = "My art";
+const GALLERY: usize = 0;
+const CREATE: usize = 1;
+const SETTINGS: usize = 2;
 /// Minutes between pieces, and their names.
 const CHANGES: [(u32, &str); 4] = [(0, "Off"), (15, "15 min"), (60, "1 hour"), (1440, "1 day")];
 /// The space for the drawn monitors.
 const DESK: (f32, f32) = (SIDE - 36.0, 206.0);
 
 struct Piece {
-    slug: &'static str,
-    name: &'static str,
+    slug: Cow<'static, str>,
+    name: Cow<'static, str>,
     category: &'static str,
     note: &'static str,
+}
+
+impl Piece {
+    fn custom((slug, name): (String, String)) -> Self {
+        Self {
+            slug: slug.into(),
+            name: name.into(),
+            category: MINE,
+            note: "Saved with its own look and motion. Open in Create to edit a copy.",
+        }
+    }
 }
 
 /// One of the user's monitors, drawn in the side panel.
@@ -76,7 +96,7 @@ struct Screen {
     at: (f32, f32),
     size: (f32, f32),
     picture: Pixels,
-    jobs: Sender<Job>,
+    jobs: Sender<Option<Job>>,
     job: Option<Job>,
 }
 
@@ -92,8 +112,12 @@ struct State {
     target: Option<usize>,
     query: TextEdit,
     /// The picture clicked last, to tell a double click.
-    clicked: Option<(&'static str, Instant)>,
-    in_settings: bool,
+    clicked: Option<(usize, Instant)>,
+    page: usize,
+    editor: Option<Box<editor::Editor>>,
+    handle: Option<rune::AppHandle<State>>,
+    deleting: Option<String>,
+    project_error: Option<&'static str>,
     /// The side panel shows the finer settings of the look.
     adjusting: bool,
     /// The user's own characters, as typed.
@@ -113,13 +137,14 @@ impl State {
     fn new() -> State {
         let piece = |line: &'static str| {
             let mut f = line.split('\t');
-            Some(Piece { slug: f.next()?, name: f.next()?, category: f.next()?, note: f.next()? })
+            Some(Piece { slug: f.next()?.into(), name: f.next()?.into(), category: f.next()?, note: f.next()? })
         };
-        let pieces: Vec<Piece> = INDEX.lines().filter_map(piece).collect();
+        let mut pieces: Vec<Piece> = INDEX.lines().filter_map(piece).collect();
         let mut counts = BTreeMap::new();
         pieces.iter().for_each(|p| *counts.entry(p.category).or_insert(0) += 1);
         let mut categories: Vec<_> = counts.into_iter().collect();
         categories.sort_by_key(|c| std::cmp::Reverse(c.1));
+        pieces.extend(project::list().into_iter().rev().map(Piece::custom));
         let saved = Config::load();
         let mut s = State {
             pieces,
@@ -130,7 +155,11 @@ impl State {
             target: None,
             query: TextEdit::default(),
             clicked: None,
-            in_settings: false,
+            page: GALLERY,
+            editor: None,
+            handle: None,
+            deleting: None,
+            project_error: None,
             adjusting: false,
             chars: TextEdit::new(saved.style.chars.as_str()),
             held: None,
@@ -157,6 +186,8 @@ impl State {
     }
 
     fn choose(&mut self, slug: &str) {
+        self.deleting = None;
+        self.project_error = None;
         match self.target.and_then(|i| self.screens.get(i)) {
             Some(s) => _ = self.draft.monitors.insert(s.monitor.id.clone(), slug.into()),
             None => {
@@ -168,11 +199,11 @@ impl State {
     }
 
     /// A click looks at a picture. A double click sets it as wallpaper.
-    fn click(&mut self, slug: &'static str) {
+    fn click(&mut self, index: usize) {
         let double = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
-        let again = self.clicked.is_some_and(|(last, when)| last == slug && when.elapsed() < double);
-        self.choose(slug);
-        self.clicked = if again { None } else { Some((slug, Instant::now())) };
+        let again = self.clicked.is_some_and(|(last, when)| last == index && when.elapsed() < double);
+        self.choose(&self.pieces[index].slug.clone());
+        self.clicked = if again { None } else { Some((index, Instant::now())) };
         if again {
             self.apply();
         }
@@ -183,12 +214,15 @@ impl State {
         let found = self.found();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as usize);
         if !found.is_empty() {
-            self.choose(self.pieces[found[now % found.len()]].slug);
+            self.choose(&self.pieces[found[now % found.len()]].slug.clone());
         }
     }
 
     /// Play the draft on the drawn monitors, where it changed.
     fn preview(&mut self) {
+        if self.page != GALLERY {
+            return;
+        }
         for i in 0..self.screens.len() {
             let piece = self.slug_on(Some(i)).to_string();
             let index = self.piece(&piece).unwrap_or(0);
@@ -199,12 +233,16 @@ impl State {
                 monitor: (s.monitor.area.w as u32, s.monitor.area.h as u32),
                 view: (s.size.0 as u32, s.size.1 as u32),
                 fit: self.draft.fit,
-                style: self.draft.style.clone(),
+                style: if project::is_project(&self.pieces[index].slug) {
+                    Style::default()
+                } else {
+                    self.draft.style.clone()
+                },
                 max_fps: self.draft.max_fps,
             };
             if s.job.as_ref() != Some(&job) {
                 s.job = Some(job.clone());
-                _ = s.jobs.send(job);
+                _ = s.jobs.send(Some(job));
             }
         }
     }
@@ -272,7 +310,7 @@ impl State {
         let query = self.query.text.to_lowercase();
         let hit = |p: &Piece| {
             let shown = match self.category {
-                Some(FAVORITES) => self.saved.favorites.iter().any(|f| f == p.slug),
+                Some(FAVORITES) => self.saved.favorites.iter().any(|id| id == &p.slug),
                 Some(c) => c == p.category,
                 None => true,
             };
@@ -282,7 +320,11 @@ impl State {
             let all = format!("{} {} {}", p.name, p.category, p.note).to_lowercase();
             query.split_whitespace().all(|w| all.contains(w))
         };
-        (0..self.pieces.len()).filter(|&i| hit(&self.pieces[i])).collect()
+        let mut found: Vec<_> = (0..self.pieces.len()).filter(|&i| hit(&self.pieces[i])).collect();
+        if self.category == Some(MINE) {
+            found.reverse()
+        }
+        found
     }
 
     fn thumb(&self, index: usize) -> Pixels {
@@ -290,7 +332,18 @@ impl State {
         if made.len() > 60 {
             made.clear();
         }
-        let make = || Pixels::from_rgba(thumbs::W as u32, thumbs::H as u32, thumbs.get(index).unwrap_or_default());
+        let make = || {
+            let rgba = if self.pieces[index].category == MINE {
+                canvas::thumbnail(&self.pieces[index].slug)
+            } else {
+                thumbs.get(index)
+            };
+            Pixels::from_rgba(
+                thumbs::W as u32,
+                thumbs::H as u32,
+                rgba.unwrap_or_else(|| vec![0; thumbs::W * thumbs::H * 4]),
+            )
+        };
         made.entry(index).or_insert_with(make).clone()
     }
 }
@@ -350,9 +403,8 @@ fn header(s: &State, t: Theme) -> El {
     let letters = TextStyle::new(20.5, 500.0).family(Family::Named("Archivo Expanded")).tracking(-0.45);
     let word = text("ynxengine").font(letters).color(t.fg);
     let logo = row().gap(2.0).center_y().label(TITLE).child(mark).child(word);
-    let tabs = ["Gallery", "Settings"].map(String::from);
-    let tabs =
-        segments("tabs", "Page", &tabs, usize::from(s.in_settings), t, |s: &mut State, i| s.in_settings = i == 1);
+    let tabs = ["Gallery", "Create", "Settings"].map(String::from);
+    let tabs = segments("tabs", "Page", &tabs, s.page, t, State::page);
     let search = row().w(240.0).h(38.0).px(14.0).center_y().radius(12.0).fill(t.soft).border(1.0, t.line).child(
         text_input(&s.query, body(14.0))
             .key("query")
@@ -364,7 +416,7 @@ fn header(s: &State, t: Theme) -> El {
             .on_edit(|s: &mut State| &mut s.query),
     );
     let side = || row().w(300.0).center_y();
-    let right = if s.in_settings { side() } else { side().justify_end().child(search) };
+    let right = if s.page != GALLERY { side() } else { side().justify_end().child(search) };
     row().w_full().h(HEADER).px(20.0).center_y().justify_between().child(side().child(logo)).child(tabs).child(right)
 }
 
@@ -392,14 +444,16 @@ fn categories(s: &State, t: Theme) -> El {
     };
     // Nothing here scrolls sideways, because a mouse wheel cannot. Closed, one line holds the
     // largest categories and always the chosen one.
+    let count = s.pieces.iter().filter(|p| p.category == MINE).count();
+    let shown = SHOWN - usize::from(count > 0);
     let mut names = s.categories.clone();
     if !s.all_categories {
         if let Some(at) = names.iter().position(|c| Some(c.0) == s.category)
-            && at >= SHOWN
+            && at >= shown
         {
-            names.swap(at, SHOWN - 1);
+            names.swap(at, shown - 1);
         }
-        names.truncate(SHOWN);
+        names.truncate(shown);
     }
     let more = row()
         .key("more")
@@ -418,6 +472,7 @@ fn categories(s: &State, t: Theme) -> El {
         .child(text(if s.all_categories { "Less" } else { "More" }).font(LABEL).color(t.fg));
     let first = row().w_full().flex_wrap().gap(4.0).child(chip(None, s.pieces.len()));
     let first = first.child(chip(Some(FAVORITES), s.saved.favorites.len()));
+    let first = if count > 0 { first.child(chip(Some(MINE), count)) } else { first };
     let chips = names.into_iter().fold(first, |r, (name, n)| r.child(chip(Some(name), n)));
     chips.child(more)
 }
@@ -567,7 +622,7 @@ fn adjustments(s: &State, t: Theme) -> El {
 
 fn card(s: &State, index: usize, t: Theme) -> El {
     let p = &s.pieces[index];
-    let slug = p.slug;
+    let slug = p.slug.as_ref();
     let chosen = s.slug_on(s.target) == slug;
     let live = s.saved.piece == slug || s.saved.monitors.values().any(|v| v == slug);
     let ring = if chosen { t.primary[0] } else { t.line };
@@ -596,7 +651,7 @@ fn card(s: &State, index: usize, t: Theme) -> El {
         .radius(ROUND)
         .fill(t.on_primary.alpha(if marked { 0.86 } else { 0.5 }))
         .hover(t.line)
-        .on_press(move |s: &mut State| s.mark(slug))
+        .on_press(move |s: &mut State| s.mark(&s.pieces[index].slug.clone()))
         .child(text(if marked { "\u{2665}" } else { "\u{2661}" }).font(TextStyle::new(17.0, 400.0)).color(if marked {
             t.primary[0]
         } else {
@@ -604,17 +659,17 @@ fn card(s: &State, index: usize, t: Theme) -> El {
         }));
     let picture = picture.child(heart);
     col()
-        .key(slug)
+        .key(p.slug.to_string())
         .role("button")
-        .label(p.name)
+        .label(p.name.to_string())
         .checked(chosen)
         .focusable(true)
         .focus_ring(2.0, 2.0, t.tint)
         .w(CARD.0)
         .gap(9.0)
-        .on_press(move |s: &mut State| s.click(slug))
+        .on_press(move |s: &mut State| s.click(index))
         .child(picture)
-        .child(text(p.name).font(body(13.0)).color(if chosen { t.fg } else { t.muted }).truncate())
+        .child(text(p.name.to_string()).font(body(13.0)).color(if chosen { t.fg } else { t.muted }).truncate())
 }
 
 fn gallery(s: &State, t: Theme) -> El {
@@ -624,7 +679,7 @@ fn gallery(s: &State, t: Theme) -> El {
     let rows = col().key("rows").w_full().virtual_rows(
         found.len().div_ceil(COLUMNS),
         CARD_ROW,
-        move |s: &State, i| s.pieces[keys[i * COLUMNS]].slug.into(),
+        move |s: &State, i| s.pieces[keys[i * COLUMNS]].slug.to_string().into(),
         move |s: &State, i| {
             let line = found.iter().skip(i * COLUMNS).take(COLUMNS);
             line.fold(row().h(CARD_ROW).pt(3.0).px(3.0).gap(8.0), |r, &p| r.child(card(s, p, t)))
@@ -640,7 +695,11 @@ fn gallery(s: &State, t: Theme) -> El {
     } else {
         col().key("grid").w_full().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).child(rows)
     };
-    col().grow(1.0).h_full().gap(10.0).child(categories(s, t)).child(looks(s, t)).child(grid)
+    let mut list = col().grow(1.0).h_full().gap(10.0).child(categories(s, t));
+    if s.category != Some(MINE) && !project::is_project(s.slug_on(s.target)) {
+        list = list.child(looks(s, t))
+    }
+    list.child(grid)
 }
 
 /// The user's monitors as they stand, each playing what it would show. Press one to change it.
@@ -677,14 +736,14 @@ fn desk(s: &State, t: Theme) -> El {
 fn panel(s: &State, t: Theme) -> El {
     let mut side = glass(18.0, t).w(SIDE).h_full().padding(18.0).gap(16.0).child(desk(s, t));
     let Some(p) = s.piece(s.slug_on(s.target)).map(|i| &s.pieces[i]) else { return side };
-    if s.screens.len() > 1 && !s.adjusting {
+    if s.screens.len() > 1 && (!s.adjusting || p.category == MINE) {
         let mut names = vec!["All monitors".to_string()];
         names.extend((1..=s.screens.len()).map(|n| n.to_string()));
         let target = s.target.map_or(0, |i| i + 1);
         let pick = segments("target", "Show on", &names, target, t, |s: &mut State, i| s.target = i.checked_sub(1));
         side = side.child(row().w_full().justify_center().child(pick));
     }
-    let name = text(p.name)
+    let name = text(p.name.to_string())
         .font(title(24.0))
         .color(t.fg)
         .text_gradient(Gradient::vertical(Color::srgb(0xffffff), Color::srgb(0xc8bfc4)));
@@ -706,6 +765,13 @@ fn panel(s: &State, t: Theme) -> El {
     } else {
         metal("set", "Set as wallpaper", t, State::apply).w_full().justify_between()
     };
+    if p.category == MINE {
+        side = side.child(words).child(el().grow(1.));
+        if let Some(error) = s.project_error {
+            side = side.child(text(error).font(body(13.)).color(t.tint))
+        }
+        return side.child(editor::actions(s, t)).child(set);
+    }
     if s.adjusting {
         return side.child(adjustments(s, t)).child(el().grow(1.0)).child(set);
     }
@@ -778,7 +844,9 @@ fn settings(s: &State, t: Theme) -> El {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = theme();
-    let page = if s.in_settings {
+    let page = if s.page == CREATE {
+        editor::view(s, t)
+    } else if s.page == SETTINGS {
         settings(s, t)
     } else {
         row().w_full().grow(1.0).min_h(0.0).padding(20.0).gap(20.0).child(gallery(s, t)).child(panel(s, t))
@@ -816,6 +884,8 @@ fn main() {
     options.resizable = false;
     let app = App::new(spec);
     let handle = app.handle();
+    let ui = handle.clone();
+    handle.update(move |s, _| s.handle = Some(ui));
     std::thread::spawn(move || {
         let changed = || std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
         let mut last = changed();

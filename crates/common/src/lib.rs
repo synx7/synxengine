@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod config;
 pub mod monitor;
 pub mod pack;
+pub mod project;
 pub mod raster;
 pub mod reel;
 pub mod style;

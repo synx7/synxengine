@@ -35,17 +35,28 @@ pub struct Job {
     pub max_fps: u32,
 }
 
-pub fn run(jobs: Receiver<Job>, out: Pixels, mut thumbs: Thumbs, hidden: impl Fn() -> bool) {
+pub fn run(jobs: Receiver<Option<Job>>, out: Pixels, mut thumbs: Thumbs, hidden: impl Fn() -> bool) {
     let Ok(mut job) = jobs.recv() else { return };
     loop {
         // Only the newest choice matters when several came in.
         while let Ok(newer) = jobs.try_recv() {
             job = newer;
         }
-        if let Some(rgba) = thumbs.get(job.index) {
-            out.set(job.view.0, job.view.1, cover(&rgba, job.view));
+        let Some(current) = job else {
+            let Ok(new) = jobs.recv() else { return };
+            job = new;
+            continue;
+        };
+        let job_ref = &current;
+        let thumb = if common::project::is_project(&job_ref.piece) {
+            super::canvas::thumbnail(&job_ref.piece)
+        } else {
+            thumbs.get(job_ref.index)
+        };
+        if let Some(rgba) = thumb {
+            out.set(job_ref.view.0, job_ref.view.1, cover(&rgba, job_ref.view));
         }
-        match show(&job, &jobs, &out, &hidden) {
+        match show(job_ref, &jobs, &out, &hidden) {
             Some(newer) => job = newer,
             None => return,
         }
@@ -53,12 +64,19 @@ pub fn run(jobs: Receiver<Job>, out: Pixels, mut thumbs: Thumbs, hidden: impl Fn
 }
 
 /// Play one job until the next one arrives.
-fn show(job: &Job, jobs: &Receiver<Job>, out: &Pixels, hidden: &impl Fn() -> bool) -> Option<Job> {
+fn show(job: &Job, jobs: &Receiver<Option<Job>>, out: &Pixels, hidden: &impl Fn() -> bool) -> Option<Option<Job>> {
     let path = reel_path(&job.piece, job.monitor.0, job.monitor.1, job.fit, &job.style, job.max_fps);
     let early = early_path(&path);
     let mut film = read(&path).map(|r| Film::new(r, job, 0));
     let mut child = if film.is_none() { record(job) } else { None };
+    let mut displayed = false;
     loop {
+        if child.is_none()
+            && (film.is_none()
+                || (displayed && film.as_ref().is_some_and(|f| f.reel.deltas.len() == f.reel.frames as usize)))
+        {
+            return jobs.recv().ok();
+        }
         let wait = film.as_ref().map_or(POLL, |f| Duration::from_millis(1000 / u64::from(f.reel.fps)));
         match jobs.recv_timeout(wait) {
             Err(RecvTimeoutError::Timeout) => {}
@@ -83,6 +101,7 @@ fn show(job: &Job, jobs: &Receiver<Job>, out: &Pixels, hidden: &impl Fn() -> boo
         if let Some(f) = &mut film
             && !hidden()
         {
+            displayed = true;
             f.step();
             out.set(job.view.0, job.view.1, f.rgba.clone());
         }
@@ -127,6 +146,7 @@ struct Film {
     zoom: f32,
     cell: [usize; 2],
     tile: Vec<u32>,
+    tiny: Vec<u32>,
     view: (isize, isize),
     rgba: Vec<u8>,
 }
@@ -135,7 +155,21 @@ impl Film {
     fn new(reel: Reel, job: &Job, frame: u32) -> Film {
         let zoom = job.view.0 as f32 / job.monitor.0 as f32;
         let cell = reel.cell.map(|c| (c as f32 * zoom).ceil().max(1.0) as u32);
+        // A 1px font drops entire strokes. At this scale use each tile's mean colour,
+        // measured once from its full-size glyph, including the background.
+        let mut tiny = Vec::new();
+        if cell[0] <= 2 && cell[1] <= 3 {
+            let raster = Raster::new(&reel.tiles, reel.cell);
+            let area = (reel.cell[0] * reel.cell[1]) as usize;
+            let mut pixels = vec![0; area];
+            for i in 0..reel.tiles.len() {
+                raster.block(&[i as u16], 1, (1, 1), &mut pixels);
+                let mean = |shift: u32| pixels.iter().map(|p| (p >> shift) & 255).sum::<u32>() / area as u32;
+                tiny.push((mean(16) << 16) | (mean(8) << 8) | mean(0));
+            }
+        }
         let mut f = Film {
+            tiny,
             raster: Raster::new(&reel.tiles, cell),
             cells: reel.first.clone(),
             at: 0,
@@ -179,7 +213,11 @@ impl Film {
             ((self.reel.origin[axis] as f32 + n as f32 * cell) * self.zoom).round() as isize
         };
         let (left, top) = (place(0, i % cols), place(1, i / cols));
-        self.raster.block(&self.cells[i..=i], 1, (1, 1), &mut self.tile);
+        if let Some(&pixel) = self.tiny.get(self.cells[i] as usize) {
+            self.tile.fill(pixel);
+        } else {
+            self.raster.block(&self.cells[i..=i], 1, (1, 1), &mut self.tile);
+        }
         for (n, p) in self.tile.iter().enumerate() {
             let (x, y) = (left + (n % self.cell[0]) as isize, top + (n / self.cell[0]) as isize);
             if (0..self.view.0).contains(&x) && (0..self.view.1).contains(&y) {

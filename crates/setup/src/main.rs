@@ -5,7 +5,7 @@
 //!
 //! - no arguments: ask, then install
 //! - `--silent`: install or update without questions
-//! - `--uninstall [--silent]`: remove everything, settings too
+//! - `--uninstall [--silent]`: remove the programs, settings and cache. Keep user art.
 #![windows_subsystem = "windows"]
 
 use common::{HOST_CLASS, ICON, autostart, config, monitor::wide, pack};
@@ -231,7 +231,8 @@ fn register(dir: &Path, size: usize) {
 
 /// A program cannot delete itself while it runs, so a copy in the temp folder does the rest.
 fn uninstall(silent: bool) -> Res<()> {
-    let question = "Remove synxengine?\n\nThis also removes your settings and the recorded wallpapers.";
+    let question =
+        "Remove synxengine?\n\nThis also removes your settings and recorded wallpapers. Your own projects are kept.";
     let ask = || unsafe {
         let style = MB_YESNO | MB_ICONQUESTION;
         MessageBoxW(std::ptr::null_mut(), wide(question).as_ptr(), wide(NAME).as_ptr(), style) == IDYES
@@ -265,8 +266,11 @@ fn remove(dir: &str, silent: bool) -> Res<()> {
     autostart::set(false);
     _ = fs::remove_file(shortcut()?);
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, ENTRY) };
+    _ = fs::remove_file(config::config_path());
+    _ = fs::remove_dir_all(config::cache_dir());
     for data in config::data_dirs() {
-        _ = fs::remove_dir_all(data);
+        // Leave the user's artwork and any other personal files in place.
+        _ = fs::remove_dir(data);
     }
     // The uninstaller that started this may need a moment to end.
     let mut tries = 0;

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/common", "crates/engine", "crates/host", "crates/settings", "crates/xtask"]
+default-members = ["crates/host", "crates/settings"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+common = { package = "asciiwall-common", path = "crates/common" }
+engine = { package = "asciiwall-engine", path = "crates/engine" }
+windows-sys = "0.61"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The only code that runs often or long: playing a reel, and recording one.
+[profile.release.package.asciiwall-common]
+opt-level = 3
+[profile.release.package.asciiwall-engine]
+opt-level = 3
+
+# `cargo build --profile fast` for work on the settings window: links in seconds, not minutes.
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true

@@ -1,0 +1,5 @@
+# Fold identical functions. Generic code makes many, and this removes megabytes of them.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-Clink-arg=-Wl,--icf=all"]
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Clink-arg=/OPT:REF,ICF"]

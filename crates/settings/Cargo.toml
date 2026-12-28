@@ -1,0 +1,23 @@
+[package]
+name = "asciiwall-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Adds Rune's `--snap` and `--script` flags, to check the window without opening it.
+tooling = ["rune/tooling", "rune/headless"]
+
+[dependencies]
+common.workspace = true
+
+# CPU renderer only. A Direct3D device would add tens of MB for a window that is mostly still.
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "947f29f1830b3cbe9ac3ce450c071ee974880bd3"
+default-features = false
+features = ["cpu-boot", "partial-damage", "retained-paint", "text-edit", "text-full", "virtual-list"]
+
+[dependencies.windows-sys]
+workspace = true
+features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"]

@@ -1,0 +1,440 @@
+//! asciiwall: animated ASCII art behind the desktop icons.
+//!
+//! The process that stays running only plays reels. It never loads the script engine: recording
+//! happens in a short-lived copy of this exe (`--record`), so its memory goes away with it.
+#![windows_subsystem = "windows"]
+mod desktop;
+mod player;
+
+use common::{
+    BG, HOST_CLASS, MSG_RECORDED, MSG_RELOAD, autostart,
+    config::{Config, Fit, cache_dir, early_path, reel_path},
+    monitor::{Monitor, monitors, wide},
+    raster::Raster,
+    reel::{Reel, Tile},
+};
+use player::Player;
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    env, fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    ptr::{null, null_mut},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{Power::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+use windows_sys::w;
+
+static LIBRARY: &[u8] = include_bytes!("../../../assets/library.bin");
+
+const MSG_TRAY: u32 = WM_APP + 3;
+const WATCH: usize = 1;
+const SETTINGS: usize = 1;
+const SHUFFLE: usize = 2;
+const PAUSE: usize = 3;
+const AUTOSTART: usize = 4;
+const QUIT: usize = 5;
+const CACHE_LIMIT: u64 = 64 << 20;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["--record", piece, w, h, fit, fps] => {
+            let done = record(piece, w, h, fit, fps);
+            std::process::exit(i32::from(done.is_none()));
+        }
+        ["--shuffle"] => shuffle(),
+        _ => run(),
+    }
+}
+
+/// Record one reel into the cache. Runs in its own process.
+fn record(piece: &str, w: &str, h: &str, fit: &str, fps: &str) -> Option<()> {
+    let (w, h, max_fps, fit) = (w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?, Fit::parse(fit)?);
+    let want = engine::Want { w, h, fit, max_fps, budget: Duration::from_secs(8) };
+    let path = reel_path(piece, w, h, fit, max_fps);
+    let early = early_path(&path);
+    fs::create_dir_all(cache_dir()).ok()?;
+    trim_cache();
+    let library = engine::Library::unpack(LIBRARY)?;
+    let reel = engine::record(&library, piece, &want, |reel| {
+        if store(&early, &reel).is_some() {
+            unsafe { PostMessageW(host_window(), MSG_RECORDED, 0, 0) };
+        }
+    });
+    let done = store(&path, &reel.ok()?);
+    _ = fs::remove_file(early);
+    done
+}
+
+/// Write to another name first, so nobody reads half a file.
+fn store(path: &Path, reel: &Reel) -> Option<()> {
+    let tmp = path.with_extension(std::process::id().to_string());
+    fs::write(&tmp, reel.to_bytes()).ok()?;
+    fs::rename(tmp, path).ok()
+}
+
+fn read(path: &Path) -> Option<Reel> {
+    Reel::from_bytes(&fs::read(path).ok()?)
+}
+
+/// Drop the reels recorded longest ago once the cache is over its limit.
+fn trim_cache() {
+    let files = fs::read_dir(cache_dir()).into_iter().flatten().flatten();
+    let mut files: Vec<_> =
+        files.filter_map(|f| f.metadata().ok().map(|m| (m.modified().ok(), m.len(), f.path()))).collect();
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, len, path) in files {
+        if total <= CACHE_LIMIT {
+            break;
+        }
+        total -= len;
+        _ = fs::remove_file(path);
+    }
+}
+
+fn shuffle() {
+    let Some(pieces) = engine::Library::unpack(LIBRARY).map(|l| l.pieces()) else { return };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as usize);
+    let mut c = Config::load();
+    c.piece = pieces[now % pieces.len()].clone();
+    c.monitors.clear();
+    if c.save().is_ok() {
+        unsafe { PostMessageW(host_window(), MSG_RELOAD, 0, 0) };
+    }
+}
+
+fn host_window() -> HWND {
+    unsafe { FindWindowW(wide(HOST_CLASS).as_ptr(), null()) }
+}
+
+struct App {
+    hwnd: HWND,
+    config: Config,
+    players: Vec<Player>,
+    strip: Vec<u32>,
+    /// Reels being recorded, or that could not be.
+    asked: HashSet<PathBuf>,
+    paused: bool,
+    /// The session is locked, or the screens are off.
+    away: bool,
+    display_off: bool,
+    taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app, or does nothing when a nested message arrives while it is in use.
+fn with(f: impl FnOnce(&mut App)) {
+    APP.with(|a| {
+        if let Ok(mut a) = a.try_borrow_mut()
+            && let Some(a) = a.as_mut()
+        {
+            f(a);
+        }
+    });
+}
+
+fn run() {
+    if !host_window().is_null() {
+        return open_settings();
+    }
+    unsafe {
+        let class = wide(HOST_CLASS);
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(host_proc);
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        wc.lpfnWndProc = Some(view_proc);
+        wc.lpszClassName = player::CLASS;
+        RegisterClassW(&wc);
+        // A hidden top-level window: message-only windows miss display and Explorer broadcasts.
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(),
+            null_mut(), null_mut(),
+        );
+        let app = App {
+            hwnd,
+            config: Config::load(),
+            players: Vec::new(),
+            strip: Vec::new(),
+            asked: HashSet::new(),
+            paused: false,
+            away: false,
+            display_off: false,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+        };
+        APP.set(Some(app));
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        RegisterPowerSettingNotification(hwnd.cast(), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        with(|a| {
+            a.tray(NIM_ADD);
+            a.rebuild();
+        });
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+impl App {
+    /// Make the windows match the monitors. Needed at start, on display changes and when
+    /// Explorer restarts, because it owns the parent window.
+    fn rebuild(&mut self) {
+        let monitors = monitors();
+        let same = self.players.iter().map(|p| &p.monitor).eq(&monitors);
+        if !(same && self.players.iter().all(|p| unsafe { IsWindow(p.hwnd) } != 0)) {
+            self.players.clear();
+            if let Some(layer) = desktop::layer() {
+                self.players = monitors.into_iter().filter_map(|m| Player::open(m, &layer)).collect();
+            }
+        }
+        self.load();
+        self.watch();
+    }
+
+    fn reel_for(&self, m: &Monitor) -> PathBuf {
+        let c = &self.config;
+        reel_path(c.piece_for(&m.id), m.area.w as u32, m.area.h as u32, c.fit, c.max_fps)
+    }
+
+    /// Give every player its reel, and record the ones that do not exist yet.
+    fn load(&mut self) {
+        let mut jobs = Vec::new();
+        for i in 0..self.players.len() {
+            let path = self.reel_for(&self.players[i].monitor);
+            if self.players[i].shows(&path) {
+                continue;
+            }
+            let early = early_path(&path);
+            if let Some(reel) = read(&path) {
+                self.asked.remove(&path);
+                self.players[i].show(path, reel);
+            } else if self.asked.contains(&path) {
+                if !self.players[i].shows(&early)
+                    && let Some(reel) = read(&early)
+                {
+                    self.players[i].show(early, reel);
+                }
+            } else {
+                _ = fs::remove_file(early);
+                self.asked.insert(path);
+                let m = &self.players[i].monitor;
+                jobs.push([
+                    self.config.piece_for(&m.id).to_string(),
+                    m.area.w.to_string(),
+                    m.area.h.to_string(),
+                    self.config.fit.name().into(),
+                    self.config.max_fps.to_string(),
+                ]);
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            for job in jobs {
+                let Ok(exe) = env::current_exe() else { return };
+                let quiet = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW;
+                _ = Command::new(exe).arg("--record").args(job).creation_flags(quiet).status();
+                unsafe { PostMessageW(hwnd as HWND, MSG_RECORDED, 0, 0) };
+            }
+        });
+    }
+
+    /// Play only what can be seen, and stop even this check while nobody can look.
+    fn watch(&mut self) {
+        let away = self.away || self.display_off;
+        unsafe {
+            if away || self.paused {
+                KillTimer(self.hwnd, WATCH);
+            } else {
+                SetCoalescableTimer(self.hwnd, WATCH, 1000, None, 500);
+            }
+        }
+        let stop = away || self.paused || (self.config.pause_on_battery && on_battery());
+        let covered = if stop { Vec::new() } else { desktop::covered(self.players.iter().map(|p| p.monitor.area)) };
+        for (i, p) in self.players.iter_mut().enumerate() {
+            p.run(!stop && (!covered[i] || cfg!(feature = "always-play")));
+        }
+    }
+
+    fn tray(&self, action: u32) {
+        unsafe {
+            let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+            d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            d.hWnd = self.hwnd;
+            d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            d.uCallbackMessage = MSG_TRAY;
+            for (to, c) in d.szTip.iter_mut().zip("asciiwall".encode_utf16()) {
+                *to = c;
+            }
+            if action == NIM_ADD {
+                d.hIcon = icon();
+            }
+            Shell_NotifyIconW(action, &d);
+            DestroyIcon(d.hIcon);
+        }
+    }
+
+    fn command(&mut self, id: usize) {
+        match id {
+            SETTINGS => open_settings(),
+            SHUFFLE => {
+                if let Ok(exe) = env::current_exe() {
+                    _ = Command::new(exe).arg("--shuffle").spawn();
+                }
+            }
+            PAUSE => {
+                self.paused = !self.paused;
+                self.watch();
+            }
+            AUTOSTART => autostart::set(!autostart::is_on()),
+            QUIT => unsafe { _ = DestroyWindow(self.hwnd) },
+            _ => {}
+        }
+    }
+}
+
+fn on_battery() -> bool {
+    unsafe {
+        let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 0
+    }
+}
+
+fn open_settings() {
+    if let Ok(exe) = env::current_exe() {
+        _ = Command::new(exe.with_file_name("asciiwall-settings.exe")).spawn();
+    }
+}
+
+/// The tray icon: an @ on the wallpaper background.
+fn icon() -> HICON {
+    unsafe {
+        let n = GetSystemMetrics(SM_CXSMICON) as u32;
+        let mut px = vec![BG; (n * n) as usize];
+        Raster::new(&[Tile { glyph: '@' as u32, rgb: 0xff5fb0 }], [n, n]).block(&[0], 1, (1, 1), &mut px);
+        px.iter_mut().for_each(|p| *p |= 0xff00_0000);
+        let color = CreateBitmap(n as i32, n as i32, 1, 32, px.as_ptr().cast());
+        let mask = CreateBitmap(n as i32, n as i32, 1, 1, null());
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
+        DeleteObject(color);
+        DeleteObject(mask);
+        icon
+    }
+}
+
+fn show_menu(hwnd: HWND, paused: bool) -> usize {
+    unsafe {
+        let menu = CreatePopupMenu();
+        let check = |on: bool| if on { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, 0, SETTINGS, w!("Settings..."));
+        AppendMenuW(menu, 0, SHUFFLE, w!("Random piece"));
+        AppendMenuW(menu, check(paused), PAUSE, w!("Pause"));
+        AppendMenuW(menu, check(autostart::is_on()), AUTOSTART, w!("Start with Windows"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, 0, QUIT, w!("Quit"));
+        let mut p = std::mem::zeroed();
+        GetCursorPos(&mut p);
+        // Without this the menu stays open when the user clicks elsewhere.
+        SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, null());
+        DestroyMenu(menu);
+        id as usize
+    }
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => with(App::watch),
+        WM_DISPLAYCHANGE => with(App::rebuild),
+        MSG_RECORDED => with(App::load),
+        MSG_RELOAD => with(|a| {
+            a.config = Config::load();
+            a.asked.clear();
+            a.load();
+            a.watch();
+        }),
+        MSG_TRAY if lp as u32 == WM_LBUTTONUP => open_settings(),
+        MSG_TRAY if lp as u32 == WM_RBUTTONUP => {
+            let mut paused = false;
+            with(|a| paused = a.paused);
+            // The app must not be borrowed while the menu runs, or the wallpaper would freeze.
+            let id = show_menu(hwnd, paused);
+            if id == QUIT {
+                unsafe { DestroyWindow(hwnd) };
+            } else {
+                with(|a| a.command(id));
+            }
+        }
+        WM_WTSSESSION_CHANGE => with(|a| {
+            match wp as u32 {
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => a.away = true,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => a.away = false,
+                _ => {}
+            }
+            a.watch();
+        }),
+        WM_POWERBROADCAST => {
+            if wp as u32 == PBT_POWERSETTINGCHANGE {
+                // SAFETY: Windows passes this struct with this event. The state is one DWORD.
+                let state = unsafe { (*(lp as *const POWERBROADCAST_SETTING)).Data[0] };
+                with(|a| {
+                    a.display_off = state == 0;
+                    a.watch();
+                });
+            }
+            return 1;
+        }
+        WM_DESTROY => {
+            with(|a| {
+                a.tray(NIM_DELETE);
+                a.players.clear();
+            });
+            unsafe { PostQuitMessage(0) };
+        }
+        _ => {
+            let mut explorer_restarted = false;
+            with(|a| explorer_restarted = msg == a.taskbar_created);
+            if !explorer_restarted {
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            with(|a| {
+                a.tray(NIM_ADD);
+                a.rebuild();
+            });
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let on = |f: fn(&mut Player, &mut Vec<u32>)| {
+        with(|a| {
+            if let Some(p) = a.players.iter_mut().find(|p| p.hwnd == hwnd) {
+                f(p, &mut a.strip);
+            }
+        });
+    };
+    match msg {
+        WM_TIMER => on(Player::tick),
+        WM_PAINT => on(|p, strip| p.paint(strip)),
+        WM_ERASEBKGND => return 1,
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    0
+}

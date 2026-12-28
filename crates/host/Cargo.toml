@@ -1,0 +1,32 @@
+[package]
+name = "asciiwall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# For tools/measure.ps1: keep playing behind other windows, so every monitor counts.
+always-play = []
+
+[dependencies]
+common.workspace = true
+engine.workspace = true
+
+[dependencies.windows-sys]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-manifest = "1"

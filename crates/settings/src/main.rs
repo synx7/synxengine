@@ -16,7 +16,7 @@ use common::{
 use liquid::{LABEL, MONO, ROUND, Range, Theme, button, glass, metal, segments, slider, switch, theme};
 use preview::Job;
 use rune::{
-    App, AppSpec, Color, ColorScheme, CpuFirst, Cx, El, Gradient, Pixels, ScrollSpec, TextEdit, TextStyle,
+    App, AppSpec, Color, ColorScheme, CpuFirst, Cx, El, Family, Gradient, Pixels, ScrollSpec, TextEdit, TextStyle,
     WindowOptions, col, el, row, text, text_input,
 };
 use std::{
@@ -43,6 +43,7 @@ static FONTS: &[&[u8]] = &[
     include_bytes!("../fonts/Inter-Medium.ttf"),
     include_bytes!("../fonts/Inter-SemiBold.ttf"),
     include_bytes!("../fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../fonts/ArchivoExpanded.ttf"),
 ];
 const TITLE: &str = "synxengine";
 const WINDOW: (f32, f32) = (1120.0, 760.0);
@@ -309,10 +310,11 @@ fn body(size: f32) -> TextStyle {
 }
 
 fn header(s: &State, t: Theme) -> El {
-    // The glass S is the first letter of the name.
-    let mark = el().size(LOGO.0 as f32 / 2.0, LOGO.1 as f32 / 2.0).pixels(&s.logo);
-    let logo =
-        row().gap(1.0).center_y().label(TITLE).child(mark).child(text("ynxengine").font(title(21.0)).color(t.fg));
+    // The glass S is the first letter of the name. Font and sizes are those of synxclip.
+    let mark = el().size(29.0, 29.0 * LOGO.1 as f32 / LOGO.0 as f32).pixels(&s.logo);
+    let letters = TextStyle::new(20.5, 500.0).family(Family::Named("Archivo Expanded")).tracking(-0.45);
+    let word = text("ynxengine").font(letters).color(t.fg);
+    let logo = row().gap(2.0).center_y().label(TITLE).child(mark).child(word);
     let tabs = ["Gallery", "Settings"].map(String::from);
     let tabs =
         segments("tabs", "Page", &tabs, usize::from(s.in_settings), t, |s: &mut State, i| s.in_settings = i == 1);

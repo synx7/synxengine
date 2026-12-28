@@ -16,7 +16,7 @@ use std::{
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 use windows_sys::w;
 
-pub const CLASS: *const u16 = w!("asciiwall-view");
+pub const CLASS: *const u16 = w!("synxengine-view");
 const FRAME: usize = 1;
 
 struct Film {
@@ -237,8 +237,21 @@ const COPY: usize = 12_000;
 /// Largest block, in pixels. It bounds the buffer to 512 KB, or to one row where that is more.
 const LARGEST: usize = 128 << 10;
 
+/// Busy pieces change most of the screen. With more runs than this, sorting out blocks costs more
+/// than it saves, so whole rows are drawn.
+const BUSY: usize = 600;
+
 /// Cover sorted runs of changed cells with few blocks. `cell` is the number of pixels in one.
 fn blocks(runs: &[(usize, usize)], cols: usize, cell: usize, mut out: impl FnMut(Block)) {
+    if runs.len() > BUSY {
+        let end = runs.iter().map(|r| r.1).max().unwrap_or(0);
+        let (first, last) = (runs[0].0 / cols, (end - 1) / cols);
+        let tall = (LARGEST / (cols * cell)).max(1);
+        for y0 in (first..=last).step_by(tall) {
+            out(Block { x0: 0, x1: cols, y0, y1: (y0 + tall).min(last + 1) });
+        }
+        return;
+    }
     let mut open: Vec<Block> = Vec::with_capacity(16);
     for &(start, end) in runs {
         let mut s = start;
@@ -300,7 +313,7 @@ mod tests {
         for _ in 0..200 {
             let (cols, cell) = (20 + next(300) as usize, 9 + next(900) as usize);
             let (mut runs, mut at) = (Vec::new(), 0);
-            for _ in 0..next(120) {
+            for _ in 0..next(900) {
                 let s = at + next(90) as usize;
                 at = s + 1 + next(400) as usize;
                 runs.push((s, at));

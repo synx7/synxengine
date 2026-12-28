@@ -1,4 +1,4 @@
-//! Settings as `key=value` lines in `%APPDATA%\asciiwall\config.txt`.
+//! Settings as `key=value` lines in `%APPDATA%\synxengine\config.txt`.
 use crate::style::Style;
 use std::{
     collections::BTreeMap,
@@ -112,13 +112,24 @@ impl Config {
     }
 }
 
+/// The app used to be called asciiwall. Take its settings along, once.
+pub fn migrate() {
+    let old = |var| PathBuf::from(env::var_os(var).unwrap_or_default()).join("asciiwall");
+    if !config_path().exists() && old("APPDATA").join("config.txt").exists() {
+        _ = fs::create_dir_all(app_dir("APPDATA"));
+        _ = fs::copy(old("APPDATA").join("config.txt"), config_path());
+        _ = fs::remove_dir_all(old("LOCALAPPDATA").join("cache"));
+    }
+    crate::autostart::migrate();
+}
+
 /// Slugs become file names, so nothing else is accepted.
 pub fn is_slug(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn app_dir(var: &str) -> PathBuf {
-    PathBuf::from(env::var_os(var).unwrap_or_default()).join("asciiwall")
+    PathBuf::from(env::var_os(var).unwrap_or_default()).join("synxengine")
 }
 
 fn config_path() -> PathBuf {

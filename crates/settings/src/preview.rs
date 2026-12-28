@@ -94,7 +94,7 @@ fn read(path: &Path) -> Option<Reel> {
 }
 
 fn record(job: &Job) -> Option<Child> {
-    let exe = env::current_exe().ok()?.with_file_name("asciiwall.exe");
+    let exe = env::current_exe().ok()?.with_file_name("synxengine.exe");
     let (w, h, fps) = (job.monitor.0.to_string(), job.monitor.1.to_string(), job.max_fps.to_string());
     let args = ["--record", &job.piece, &w, &h, job.fit.name(), &fps, &job.style.key()];
     Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn().ok()

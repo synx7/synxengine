@@ -5,14 +5,7 @@
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
 //! - `sheet <w>x<h> <out.bmp> <style> <piece>...` draws how pieces look on such a monitor. A style
 //!   is written as in the config file, for example `dots.0.51.131.0.0.100.`.
-use common::{
-    BG,
-    config::Fit,
-    raster::Raster,
-    reel::{Reel, Tile},
-    style::Style,
-    thumbs,
-};
+use common::{BG, config::Fit, raster::Raster, reel::Reel, style::Style, thumbs};
 use engine::{Library, Piece, SCENES, Want, record, still};
 use std::{
     collections::HashMap,
@@ -85,7 +78,6 @@ fn pack(from: &Path) -> Res<()> {
     fs::write("assets/library.bin", &packed)?;
     fs::write("assets/thumbs.bin", &thumbs)?;
     fs::write("assets/index.tsv", index)?;
-    fs::write("assets/icon.ico", icon())?;
     println!("{} pieces: library {} KB, thumbnails {} KB", rows.len(), packed.len() / 1024, thumbs.len() / 1024);
     Ok(())
 }
@@ -129,6 +121,14 @@ fn verify(golden: &str) -> Res<()> {
         Some((share, name)) if *share > 0.01 => Err(format!("{name} differs in over 1% of its cells").into()),
         _ => Ok(()),
     }
+}
+
+/// Scenes look up the nearest palette colour once per small colour range and keep the answer. The
+/// first colour asked for decides it, so a frame depends on the frames before it. Asking for the
+/// middle of the range instead makes frames depend on time alone, so all cores can draw them.
+fn steady_colors(src: &str) -> String {
+    const KEY: &str = "const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);";
+    src.replace(KEY, &format!("{KEY} r = (r & 248) + 4; g = (g & 248) + 4; b = (b & 248) + 4;"))
 }
 
 /// Scenes look up the nearest palette colour once per small colour range and keep the answer. The

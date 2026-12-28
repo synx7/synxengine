@@ -8,7 +8,7 @@ mod preview;
 
 use common::{
     BG, HOST_CLASS, ICON, MSG_RELOAD, autostart,
-    config::{Config, Fit},
+    config::{self, Config, Fit},
     monitor::{Monitor, monitors, wide},
     style::{Look, Style, clean_chars},
     thumbs::{self, Thumbs},
@@ -36,13 +36,15 @@ use windows_sys::Win32::{
 
 static INDEX: &str = include_str!("../../../assets/index.tsv");
 static THUMBS: &[u8] = include_bytes!("../../../assets/thumbs.bin");
+static LOGO_RGBA: &[u8] = include_bytes!("../../../assets/logo.bin");
+const LOGO: (u32, u32) = (64, 48);
 static FONTS: &[&[u8]] = &[
     include_bytes!("../fonts/Inter-Regular.ttf"),
     include_bytes!("../fonts/Inter-Medium.ttf"),
     include_bytes!("../fonts/Inter-SemiBold.ttf"),
     include_bytes!("../fonts/GeistMono-Regular.ttf"),
 ];
-const TITLE: &str = "asciiwall";
+const TITLE: &str = "synxengine";
 const WINDOW: (f32, f32) = (1120.0, 760.0);
 const HEADER: f32 = 64.0;
 const SIDE: f32 = 360.0;
@@ -98,6 +100,7 @@ struct State {
     saved: Config,
     draft: Config,
     backdrop: Pixels,
+    logo: Pixels,
     thumbs: RefCell<(Thumbs, HashMap<usize, Pixels>)>,
 }
 
@@ -130,6 +133,7 @@ impl State {
             draft: saved.clone(),
             saved,
             backdrop: backdrop::paint(WINDOW.0 as usize, WINDOW.1 as usize, HEADER, 112.0),
+            logo: Pixels::from_rgba(LOGO.0, LOGO.1, LOGO_RGBA.to_vec()),
             thumbs: RefCell::new((Thumbs::new(THUMBS), HashMap::new())),
         };
         s.preview();
@@ -228,7 +232,7 @@ impl State {
             !host.is_null() && PostMessageW(host, MSG_RELOAD, 0, 0) != 0
         };
         if !sent && let Ok(exe) = env::current_exe() {
-            _ = Command::new(exe.with_file_name("asciiwall.exe")).spawn();
+            _ = Command::new(exe.with_file_name("synxengine.exe")).spawn();
         }
     }
 
@@ -305,13 +309,10 @@ fn body(size: f32) -> TextStyle {
 }
 
 fn header(s: &State, t: Theme) -> El {
-    let mark = row()
-        .size(28.0, 28.0)
-        .center()
-        .radius(9.0)
-        .gradient(t.primary[0], t.primary[1])
-        .child(text("@").font(TextStyle::new(16.0, 600.0)).color(t.on_primary));
-    let logo = row().gap(10.0).center_y().child(mark).child(text("asciiwall").font(title(17.0)).color(t.fg));
+    // The glass S is the first letter of the name.
+    let mark = el().size(LOGO.0 as f32 / 2.0, LOGO.1 as f32 / 2.0).pixels(&s.logo);
+    let logo =
+        row().gap(1.0).center_y().label(TITLE).child(mark).child(text("ynxengine").font(title(21.0)).color(t.fg));
     let tabs = ["Gallery", "Settings"].map(String::from);
     let tabs =
         segments("tabs", "Page", &tabs, usize::from(s.in_settings), t, |s: &mut State, i| s.in_settings = i == 1);
@@ -738,6 +739,7 @@ fn main() {
     if already_open() {
         return;
     }
+    config::migrate();
     let spec =
         AppSpec { families: ("Inter", "Geist Mono"), fonts: FONTS, ..AppSpec::new(TITLE, WINDOW, State::new, view) };
     let mut options = WindowOptions::default();

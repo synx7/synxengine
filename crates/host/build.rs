@@ -6,5 +6,5 @@ fn main() {
     embed_resource::compile("../../assets/icon.rc", embed_resource::NONE).manifest_optional().expect("embed the icon");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/library.bin");
-    embed_manifest(new_manifest("asciiwall").dpi_awareness(DpiAwareness::PerMonitorV2)).expect("embed the manifest");
+    embed_manifest(new_manifest("synxengine").dpi_awareness(DpiAwareness::PerMonitorV2)).expect("embed the manifest");
 }

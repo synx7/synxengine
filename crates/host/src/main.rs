@@ -1,4 +1,4 @@
-//! asciiwall: animated ASCII art behind the desktop icons.
+//! synxengine: animated ASCII art behind the desktop icons.
 //!
 //! The process that stays running only plays reels. It never loads the script engine: recording
 //! happens in a short-lived copy of this exe (`--record`), so its memory goes away with it.
@@ -8,7 +8,7 @@ mod player;
 
 use common::{
     HOST_CLASS, ICON, MSG_RECORDED, MSG_RELOAD, autostart,
-    config::{Config, Fit, cache_dir, early_path, reel_path},
+    config::{self, Config, Fit, cache_dir, early_path, reel_path},
     monitor::{Monitor, monitors, wide},
     reel::Reel,
     style::Style,
@@ -185,6 +185,7 @@ fn run() {
     if !host_window().is_null() {
         return open_settings();
     }
+    config::migrate();
     unsafe {
         let class = wide(HOST_CLASS);
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -345,7 +346,7 @@ impl App {
             d.hWnd = self.hwnd;
             d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             d.uCallbackMessage = MSG_TRAY;
-            for (to, c) in d.szTip.iter_mut().zip("asciiwall".encode_utf16()) {
+            for (to, c) in d.szTip.iter_mut().zip("synxengine".encode_utf16()) {
                 *to = c;
             }
             if action == NIM_ADD {
@@ -409,7 +410,7 @@ fn on_battery() -> bool {
 
 fn open_settings() {
     if let Ok(exe) = env::current_exe() {
-        _ = Command::new(exe.with_file_name("asciiwall-settings.exe")).spawn();
+        _ = Command::new(exe.with_file_name("synxengine-settings.exe")).spawn();
     }
 }
 

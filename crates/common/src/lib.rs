@@ -20,7 +20,7 @@ pub const SQUARE: u32 = 0x11_0100;
 pub const ICON: *const u16 = std::ptr::without_provenance(1);
 
 /// Class name of the host's hidden window, and the message that makes it re-read the config.
-pub const HOST_CLASS: &str = "asciiwall-host";
+pub const HOST_CLASS: &str = "synxengine-host";
 pub const MSG_RELOAD: u32 = 0x8001;
 /// A recording has something new in the cache.
 pub const MSG_RECORDED: u32 = 0x8002;

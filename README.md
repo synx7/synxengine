@@ -1,4 +1,6 @@
-# asciiwall
+# synxengine
+
+<img src="assets/logo.png" alt="" width="160">
 
 Animated ASCII art as a live wallpaper for Windows 10 and 11. It plays the 734 pieces of
 [ascii-magic-art](https://github.com/kailashsr38/ascii-magic-art) behind your desktop icons, on
@@ -12,23 +14,24 @@ the gnullvm one.
 
 ```powershell
 cargo build --release
-.\target\release\asciiwall.exe
+.\target\release\synxengine.exe
 ```
 
-Keep `asciiwall.exe` and `asciiwall-settings.exe` in the same folder.
+Keep `synxengine.exe` and `synxengine-settings.exe` in the same folder.
 
-- Left-click the tray icon to open the gallery. Pick a picture, then press "Set as wallpaper".
+- Left-click the tray icon to open the gallery. Double-click a picture to set it. Looks and
+  settings take effect at once.
 - Right-click it for a random piece, pause, start with Windows, and quit.
 
 ## How it stays light
 
-- `asciiwall.exe` is the only program that keeps running. It holds a recorded loop and one number
+- `synxengine.exe` is the only program that keeps running. It holds a recorded loop and one number
   per character cell. It draws the cells that change, and nothing else.
-- A piece is JavaScript. A second, short-lived `asciiwall.exe` runs it once in QuickJS and records
+- A piece is JavaScript. A second, short-lived `synxengine.exe` runs it once in QuickJS and records
   the loop, so the script engine is never in the wallpaper's memory.
 - A monitor stops when a maximised or full-screen window covers it. Everything stops when the
   screens are off or the session is locked, and on battery if you want that.
-- `asciiwall-settings.exe` is the gallery, made with [Rune](https://github.com/anomalyco/rune). It
+- `synxengine-settings.exe` is the gallery, made with [Rune](https://github.com/anomalyco/rune). It
   runs only while it is open, and draws on the CPU, so it loads no graphics driver.
 
 ## Layout
@@ -41,12 +44,14 @@ Keep `asciiwall.exe` and `asciiwall-settings.exe` in the same folder.
 | `crates/settings` | The gallery |
 | `crates/xtask` | Maintenance: pack the library, compare it with the original, time it |
 
-Settings are in `%APPDATA%\asciiwall\config.txt`. Recorded loops are in
-`%LOCALAPPDATA%\asciiwall\cache`, which you can delete at any time.
+Settings are in `%APPDATA%\synxengine\config.txt`. Recorded loops are in
+`%LOCALAPPDATA%\synxengine\cache`, which you can delete at any time.
 
 ## Maintenance
 
 ```powershell
+# Make the icon and the logo in the gallery from the logo picture.
+powershell -ExecutionPolicy Bypass -File tools\logo.ps1 -Logo assets\logo.png
 # Update the art library from a checkout of ascii-magic-art.
 cargo run --release -p xtask -- pack ..\ascii-magic-art
 # Compare every piece with the original running in Node.

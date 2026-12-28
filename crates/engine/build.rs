@@ -9,5 +9,5 @@ fn main() {
         .flag_if_supported("/std:c11")
         .flag_if_supported("/experimental:c11atomics")
         .warnings(false)
-        .compile("asciiwall_quickjs");
+        .compile("synxengine_quickjs");
 }

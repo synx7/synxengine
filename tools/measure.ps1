@@ -1,6 +1,6 @@
 # Measures the running wallpaper: CPU as a share of one core, memory, and handles.
-#   powershell -ExecutionPolicy Bypass -File tools\measure.ps1 [-Seconds 20] [-Name asciiwall]
-param([int]$Seconds = 20, [string]$Name = 'asciiwall')
+#   powershell -ExecutionPolicy Bypass -File tools\measure.ps1 [-Seconds 20] [-Name synxengine]
+param([int]$Seconds = 20, [string]$Name = 'synxengine')
 $p = Get-Process $Name -ErrorAction Stop | Sort-Object StartTime | Select-Object -First 1
 $cpu = $p.TotalProcessorTime.TotalMilliseconds
 $clock = [Diagnostics.Stopwatch]::StartNew()

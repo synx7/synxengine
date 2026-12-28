@@ -9,8 +9,8 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-common = { package = "asciiwall-common", path = "crates/common" }
-engine = { package = "asciiwall-engine", path = "crates/engine" }
+common = { package = "synxengine-common", path = "crates/common" }
+engine = { package = "synxengine-engine", path = "crates/engine" }
 windows-sys = "0.61"
 
 [profile.release]
@@ -21,9 +21,9 @@ panic = "abort"
 strip = true
 
 # The only code that runs often or long: playing a reel, and recording one.
-[profile.release.package.asciiwall-common]
+[profile.release.package.synxengine-common]
 opt-level = 3
-[profile.release.package.asciiwall-engine]
+[profile.release.package.synxengine-engine]
 opt-level = 3
 
 # `cargo build --profile fast` for work on the settings window: links in seconds, not minutes.

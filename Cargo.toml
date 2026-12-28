@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/common", "crates/engine", "crates/host", "crates/settings", "crates/xtask"]
+members = ["crates/common", "crates/engine", "crates/host", "crates/settings", "crates/setup", "crates/xtask"]
 default-members = ["crates/host", "crates/settings"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -21,6 +21,8 @@ panic = "abort"
 strip = true
 
 # The only code that runs often or long: playing a reel, and recording one.
+[profile.release.package.synxengine]
+opt-level = 3
 [profile.release.package.synxengine-common]
 opt-level = 3
 [profile.release.package.synxengine-engine]

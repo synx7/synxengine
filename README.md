@@ -6,6 +6,13 @@ Animated ASCII art as a live wallpaper for Windows 10 and 11. It plays the 734 p
 [ascii-magic-art](https://github.com/kailashsr38/ascii-magic-art) behind your desktop icons, on
 every monitor, landscape or vertical.
 
+## Install
+
+Run `synxengine-setup.exe`. It installs for your account only, into
+`%LOCALAPPDATA%\Programs\synxengine`, and needs no admin rights. Run a newer one to update: your
+settings stay. Remove it under Settings, Apps, like any other program. The file is not signed, so
+Windows may warn about it on another PC.
+
 ## Build and run
 
 You need [Rust](https://rustup.rs) 1.100 or later and a C compiler: the Visual Studio C++ build
@@ -21,6 +28,8 @@ Keep `synxengine.exe` and `synxengine-settings.exe` in the same folder.
 
 - Left-click the tray icon to open the gallery. Double-click a picture to set it. Looks and
   settings take effect at once.
+- The heart on a picture adds it to your favourites. Settings can change the wallpaper by itself,
+  between all pieces or only your favourites.
 - Right-click it for a random piece, pause, start with Windows, and quit.
 
 ## How it stays light
@@ -59,6 +68,7 @@ second cost more CPU.
 | `crates/engine` | QuickJS, and the recorder that turns a piece into a loop |
 | `crates/common` | Loop format, drawing, config, monitors, thumbnails |
 | `crates/settings` | The gallery |
+| `crates/setup` | The installer |
 | `crates/xtask` | Maintenance: pack the library, compare it with the original, time it |
 
 Settings are in `%APPDATA%\synxengine\config.txt`. Recorded loops are in
@@ -67,6 +77,8 @@ Settings are in `%APPDATA%\synxengine\config.txt`. Recorded loops are in
 ## Maintenance
 
 ```powershell
+# Make dist\synxengine-setup.exe.
+cargo build --release --workspace; cargo run --release -p xtask -- dist
 # Make the icon and the logo in the gallery from the logo picture.
 powershell -ExecutionPolicy Bypass -File tools\logo.ps1 -Logo assets\logo.png
 # Update the art library from a checkout of ascii-magic-art.

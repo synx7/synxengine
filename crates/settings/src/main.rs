@@ -54,7 +54,11 @@ const COLUMNS: usize = 3;
 const CARD: (f32, f32) = (224.0, 126.0);
 const CARD_ROW: f32 = 172.0;
 /// Categories that show before "More" is pressed.
-const SHOWN: usize = 5;
+const SHOWN: usize = 4;
+/// The category of pieces the user marked.
+const FAVORITES: &str = "Favourites";
+/// Minutes between pieces, and their names.
+const CHANGES: [(u32, &str); 4] = [(0, "Off"), (15, "15 min"), (60, "1 hour"), (1440, "1 day")];
 /// The space for the drawn monitors.
 const DESK: (f32, f32) = (SIDE - 36.0, 206.0);
 
@@ -205,7 +209,32 @@ impl State {
         }
     }
 
+    /// Take over what changed outside this window: the tray menu and the timer pick pieces too.
+    /// Returns whether anything did.
+    fn sync(&mut self) -> bool {
+        let new = Config::load();
+        if new == self.saved {
+            return false;
+        }
+        let looking = (&self.draft.piece, &self.draft.monitors) != (&self.saved.piece, &self.saved.monitors);
+        let draft = std::mem::replace(&mut self.draft, new.clone());
+        if looking {
+            (self.draft.piece, self.draft.monitors) = (draft.piece, draft.monitors);
+        }
+        self.saved = new;
+        self.preview();
+        true
+    }
+
+    fn mark(&mut self, slug: &str) {
+        self.change(|c| match c.favorites.iter().position(|f| f == slug) {
+            Some(i) => _ = c.favorites.remove(i),
+            None => c.favorites.push(slug.into()),
+        });
+    }
+
     fn apply(&mut self) {
+        self.sync();
         self.saved = self.draft.clone();
         self.save();
     }
@@ -217,6 +246,7 @@ impl State {
 
     /// Settings take effect at once. A piece that is only being looked at stays a draft.
     fn change(&mut self, f: impl Fn(&mut Config)) {
+        self.sync();
         f(&mut self.draft);
         f(&mut self.saved);
         self.save();
@@ -241,7 +271,12 @@ impl State {
     fn found(&self) -> Vec<usize> {
         let query = self.query.text.to_lowercase();
         let hit = |p: &Piece| {
-            if self.category.is_some_and(|c| c != p.category) {
+            let shown = match self.category {
+                Some(FAVORITES) => self.saved.favorites.iter().any(|f| f == p.slug),
+                Some(c) => c == p.category,
+                None => true,
+            };
+            if !shown {
                 return false;
             }
             let all = format!("{} {} {}", p.name, p.category, p.note).to_lowercase();
@@ -381,10 +416,9 @@ fn categories(s: &State, t: Theme) -> El {
         .hover(t.soft)
         .on_press(|s: &mut State| s.all_categories = !s.all_categories)
         .child(text(if s.all_categories { "Less" } else { "More" }).font(LABEL).color(t.fg));
-    let all = chip(None, s.pieces.len());
-    let chips = names
-        .into_iter()
-        .fold(row().w_full().flex_wrap().gap(4.0).child(all), |r, (name, n)| r.child(chip(Some(name), n)));
+    let first = row().w_full().flex_wrap().gap(4.0).child(chip(None, s.pieces.len()));
+    let first = first.child(chip(Some(FAVORITES), s.saved.favorites.len()));
+    let chips = names.into_iter().fold(first, |r, (name, n)| r.child(chip(Some(name), n)));
     chips.child(more)
 }
 
@@ -548,6 +582,27 @@ fn card(s: &State, index: usize, t: Theme) -> El {
         let badge = row().absolute(8.0, 8.0).h(22.0).px(9.0).center().radius(ROUND).fill(t.on_primary.alpha(0.86));
         picture = picture.child(badge.child(text("On your desktop").font(body(11.0)).color(t.primary[0])));
     }
+    let marked = s.saved.favorites.iter().any(|f| f == slug);
+    let heart = row()
+        .key("heart")
+        .role("button")
+        .label("Favourite")
+        .checked(marked)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.tint)
+        .absolute(CARD.0 - 36.0, 6.0)
+        .size(30.0, 30.0)
+        .center()
+        .radius(ROUND)
+        .fill(t.on_primary.alpha(if marked { 0.86 } else { 0.5 }))
+        .hover(t.line)
+        .on_press(move |s: &mut State| s.mark(slug))
+        .child(text(if marked { "\u{2665}" } else { "\u{2661}" }).font(TextStyle::new(17.0, 400.0)).color(if marked {
+            t.primary[0]
+        } else {
+            t.muted
+        }));
+    let picture = picture.child(heart);
     col()
         .key(slug)
         .role("button")
@@ -575,11 +630,13 @@ fn gallery(s: &State, t: Theme) -> El {
             line.fold(row().h(CARD_ROW).pt(3.0).px(3.0).gap(8.0), |r, &p| r.child(card(s, p, t)))
         },
     );
+    let nothing = if s.category == Some(FAVORITES) && s.query.text.is_empty() {
+        "Press the heart on a picture to keep it here."
+    } else {
+        "No wallpaper matches that search."
+    };
     let grid = if empty {
-        el().w_full()
-            .grow(1.0)
-            .center()
-            .child(text("No wallpaper matches that search.").font(body(14.0)).color(t.faint))
+        el().w_full().grow(1.0).center().child(text(nothing).font(body(14.0)).color(t.faint))
     } else {
         col().key("grid").w_full().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).child(rows)
     };
@@ -664,7 +721,7 @@ fn setting(name: &'static str, about: &'static str, control: El, t: Theme) -> El
         .gap(5.0)
         .child(text(name).font(body(15.0)).color(t.fg))
         .child(text(about).font(body(13.0)).color(t.faint));
-    let line = row().w_full().h(84.0).px(24.0).center_y().justify_between();
+    let line = row().w_full().h(74.0).px(24.0).center_y().justify_between();
     glass(16.0, t).w_full().child(line.child(words).child(control))
 }
 
@@ -691,9 +748,18 @@ fn settings(s: &State, t: Theme) -> El {
         autostart::set(!s.autostart);
         s.autostart = autostart::is_on();
     });
+    let names = CHANGES.map(|c| c.1.to_string());
+    let chosen = CHANGES.iter().position(|c| c.0 == s.saved.change_every).unwrap_or(0);
+    let every = segments("change", "Change the wallpaper", &names, chosen, t, |s: &mut State, i| {
+        s.change(|c| c.change_every = CHANGES[i].0);
+    });
+    let from = switch("only", "Only favourites", s.saved.only_favorites, t, |s: &mut State| {
+        let on = !s.saved.only_favorites;
+        s.change(|c| c.only_favorites = on);
+    });
     let list = col()
         .w(720.0)
-        .gap(12.0)
+        .gap(10.0)
         .child(text("Settings").font(title(28.0)).color(t.fg))
         .child(el().h(4.0))
         .child(setting(
@@ -703,9 +769,11 @@ fn settings(s: &State, t: Theme) -> El {
             t,
         ))
         .child(setting("Frames per second", "Lower uses less power.", fps, t))
+        .child(setting("Change the wallpaper", "Picks another one by itself.", every, t))
+        .child(setting("Only favourites", "Changes only between pictures you marked with a heart.", from, t))
         .child(setting("Pause on battery", "Holds the picture still while a laptop is unplugged.", battery, t))
         .child(setting("Start with Windows", "Shows your wallpaper after you sign in.", start, t));
-    row().w_full().grow(1.0).pt(36.0).justify_center().child(list)
+    row().w_full().grow(1.0).pt(28.0).justify_center().child(list)
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -746,8 +814,21 @@ fn main() {
         AppSpec { families: ("Inter", "Geist Mono"), fonts: FONTS, ..AppSpec::new(TITLE, WINDOW, State::new, view) };
     let mut options = WindowOptions::default();
     options.resizable = false;
-    App::new(spec)
-        .cpu_first(CpuFirst::Only)
+    let app = App::new(spec);
+    let handle = app.handle();
+    std::thread::spawn(move || {
+        let changed = || std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
+        let mut last = changed();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = changed();
+            if now != last {
+                last = now;
+                handle.update_if(|s: &mut State, _| s.sync());
+            }
+        }
+    });
+    app.cpu_first(CpuFirst::Only)
         .color_scheme(ColorScheme::Dark)
         .window_options(options)
         .on_window(|_| set_icon())

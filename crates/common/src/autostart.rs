@@ -1,6 +1,6 @@
 //! "Start with Windows", through the current user's Run key.
 use crate::monitor::wide;
-use std::{env, ptr::null_mut};
+use std::{env, path::Path, ptr::null_mut};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::w;
 
@@ -21,13 +21,15 @@ pub(crate) fn migrate() {
 
 /// Both programs sit in one folder, and it is always the wallpaper that starts.
 pub fn set(on: bool) {
-    unsafe {
-        if !on {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, NAME);
-        } else if let Ok(exe) = env::current_exe() {
-            let command = wide(&format!("\"{}\"", exe.with_file_name("synxengine.exe").display()));
-            let size = size_of_val(&command[..]) as u32;
-            RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ, command.as_ptr().cast(), size);
-        }
+    if !on {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, NAME) };
+    } else if let Ok(exe) = env::current_exe() {
+        enable(&exe.with_file_name("synxengine.exe"));
     }
+}
+
+pub fn enable(exe: &Path) {
+    let command = wide(&format!("\"{}\"", exe.display()));
+    let size = size_of_val(&command[..]) as u32;
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ, command.as_ptr().cast(), size) };
 }

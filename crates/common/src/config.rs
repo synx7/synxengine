@@ -42,6 +42,11 @@ pub struct Config {
     pub style: Style,
     pub max_fps: u32,
     pub pause_on_battery: bool,
+    pub favorites: Vec<String>,
+    /// Minutes until another piece is picked. 0 keeps the same one.
+    pub change_every: u32,
+    /// Pick only from the favourites, if there are any.
+    pub only_favorites: bool,
 }
 
 impl Default for Config {
@@ -53,6 +58,9 @@ impl Default for Config {
             style: Style::default(),
             max_fps: 15,
             pause_on_battery: true,
+            favorites: Vec::new(),
+            change_every: 0,
+            only_favorites: false,
         }
     }
 }
@@ -72,6 +80,9 @@ impl Config {
                 "style" => c.style = Style::parse(value).unwrap_or_default(),
                 "max_fps" => c.max_fps = value.parse().unwrap_or(c.max_fps).clamp(1, 60),
                 "pause_on_battery" => c.pause_on_battery = value != "false",
+                "favorites" => c.favorites = value.split(',').filter(|s| is_slug(s)).map(String::from).collect(),
+                "change_every" => c.change_every = value.parse().unwrap_or(0).min(60 * 24 * 7),
+                "only_favorites" => c.only_favorites = value == "true",
                 k => {
                     if let Some(id) = k.strip_prefix("monitor.")
                         && is_slug(value)
@@ -86,12 +97,15 @@ impl Config {
 
     pub fn to_text(&self) -> String {
         let mut s = format!(
-            "piece={}\nfit={}\nstyle={}\nmax_fps={}\npause_on_battery={}\n",
+            "piece={}\nfit={}\nstyle={}\nmax_fps={}\npause_on_battery={}\nchange_every={}\nonly_favorites={}\nfavorites={}\n",
             self.piece,
             self.fit.name(),
             self.style.key(),
             self.max_fps,
-            self.pause_on_battery
+            self.pause_on_battery,
+            self.change_every,
+            self.only_favorites,
+            self.favorites.join(",")
         );
         for (id, piece) in &self.monitors {
             s += &format!("monitor.{id}={piece}\n");
@@ -132,7 +146,12 @@ fn app_dir(var: &str) -> PathBuf {
     PathBuf::from(env::var_os(var).unwrap_or_default()).join("synxengine")
 }
 
-fn config_path() -> PathBuf {
+/// Everything the app keeps outside its own folder.
+pub fn data_dirs() -> [PathBuf; 2] {
+    ["APPDATA", "LOCALAPPDATA"].map(app_dir)
+}
+
+pub fn config_path() -> PathBuf {
     app_dir("APPDATA").join("config.txt")
 }
 
@@ -159,6 +178,7 @@ mod tests {
     fn config_survives_a_round_trip() {
         let mut c = Config { piece: "moonlit-sea".into(), fit: Fit::Whole, max_fps: 12, ..Config::default() };
         (c.style.look, c.style.chars) = (crate::style::Look::Dots, "o=O".into());
+        (c.favorites, c.change_every, c.only_favorites) = (vec!["plasma".into(), "campfire".into()], 60, true);
         c.monitors.insert(r"\\?\DISPLAY#GSM5B09#5&1".into(), "matrix-rain".into());
         assert_eq!(Config::parse(&c.to_text()), c);
     }

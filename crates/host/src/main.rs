@@ -26,7 +26,7 @@ use std::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -66,8 +66,11 @@ fn main() {
             let done = record(piece, w, h, fit, fps, style);
             std::process::exit(i32::from(done.is_none()));
         }
-        ["--shuffle"] => shuffle(),
-        _ => run(),
+        ["--shuffle"] => shuffle(false),
+        ["--change"] => shuffle(true),
+        // From the Start menu: the user wants to see something, not only a tray icon.
+        ["--open"] => run(true),
+        _ => run(false),
     }
 }
 
@@ -137,10 +140,22 @@ fn trim_cache() {
     }
 }
 
-fn shuffle() {
-    let Some(pieces) = engine::Library::unpack(LIBRARY).map(|l| l.pieces()) else { return };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as usize);
+/// Pick another piece for all monitors. `timed` keeps to the favourites if the user wants that.
+fn shuffle(timed: bool) {
     let mut c = Config::load();
+    let mut pieces = Vec::new();
+    if timed && c.only_favorites {
+        pieces = c.favorites.clone();
+    }
+    if pieces.is_empty() {
+        let Some(library) = engine::Library::unpack(LIBRARY) else { return };
+        pieces = library.pieces();
+    }
+    pieces.retain(|p| *p != c.piece);
+    if pieces.is_empty() {
+        return;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as usize);
     c.piece = pieces[now % pieces.len()].clone();
     c.monitors.clear();
     if c.save().is_ok() {
@@ -164,6 +179,8 @@ struct App {
     away: bool,
     display_off: bool,
     taskbar_created: u32,
+    /// When the piece that shows was picked.
+    picked: Instant,
 }
 
 thread_local! {
@@ -181,11 +198,15 @@ fn with(f: impl FnOnce(&mut App)) {
     });
 }
 
-fn run() {
+fn run(gallery: bool) {
     if !host_window().is_null() {
         return open_settings();
     }
     config::migrate();
+    stay_in_background();
+    if gallery {
+        open_settings();
+    }
     unsafe {
         let class = wide(HOST_CLASS);
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -220,6 +241,7 @@ fn run() {
             away: false,
             display_off: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            picked: Instant::now(),
         };
         APP.set(Some(app));
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
@@ -337,6 +359,11 @@ impl App {
         if revealed {
             self.load(false);
         }
+        let every = Duration::from_secs(u64::from(self.config.change_every) * 60);
+        if !every.is_zero() && !stop && self.picked.elapsed() >= every {
+            self.picked = Instant::now();
+            run_self("--change");
+        }
     }
 
     fn tray(&self, action: u32) {
@@ -360,11 +387,7 @@ impl App {
     fn command(&mut self, id: usize) {
         match id {
             SETTINGS => open_settings(),
-            SHUFFLE => {
-                if let Ok(exe) = env::current_exe() {
-                    _ = Command::new(exe).arg("--shuffle").spawn();
-                }
-            }
+            SHUFFLE => run_self("--shuffle"),
             PAUSE => {
                 self.paused = !self.paused;
                 self.watch();
@@ -401,10 +424,28 @@ fn run_recorder(job: [String; 6], wanted: usize) -> bool {
     }
 }
 
+/// Ask Windows for the efficient cores and clocks, so games keep the fast ones.
+fn stay_in_background() {
+    let eco = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    let size = size_of_val(&eco) as u32;
+    // Windows 10 before 1709 does not know this, and then nothing changes.
+    unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const eco).cast(), size) };
+}
+
 fn on_battery() -> bool {
     unsafe {
         let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
         GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 0
+    }
+}
+
+fn run_self(arg: &str) {
+    if let Ok(exe) = env::current_exe() {
+        _ = Command::new(exe).arg(arg).spawn();
     }
 }
 
@@ -463,7 +504,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DISPLAYCHANGE => unsafe { _ = SetTimer(hwnd, RESIZED, 700, None) },
         MSG_RECORDED => with(|a| a.load(false)),
         MSG_RELOAD => with(|a| {
-            a.config = Config::load();
+            let new = Config::load();
+            if (&new.piece, &new.monitors, new.change_every)
+                != (&a.config.piece, &a.config.monitors, a.config.change_every)
+            {
+                a.picked = Instant::now();
+            }
+            a.config = new;
             // Moving a slider asks for one recording after another. Only the last one counts.
             WANTED.fetch_add(1, Ordering::Relaxed);
             RECORDERS.lock().unwrap().drain(..).for_each(|mut child| _ = child.kill());

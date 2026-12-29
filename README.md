@@ -7,6 +7,8 @@
 Live ASCII art wallpapers for Windows 10 and 11.<br>
 **734 animated wallpapers. Under 6 MB of memory. About 3% of one CPU core.**
 
+<a href="https://github.com/synx7/synxengine/releases/latest/download/synxengine-setup.exe"><img src="https://img.shields.io/badge/Download_for_Windows-9.9_MB-f0318f?style=for-the-badge&labelColor=1c0010" alt="Download for Windows, 9.9 MB" height="40"></a>
+
 <img src="docs/hero.webp" alt="Sea Torii Sunset: a shrine gate in moving water, drawn in dots" width="960">
 
 </div>
@@ -56,6 +58,16 @@ and a motion, then save it to the gallery. Photos never leave your PC.
 
 <img src="docs/create.png" alt="The Create editor">
 
+## Install
+
+[Download the installer](https://github.com/synx7/synxengine/releases/latest/download/synxengine-setup.exe)
+and run it. It installs for your account only and needs no admin rights. It is not signed, so
+Windows may show a warning. Choose **More info**, then **Run anyway**. To update, run a newer
+installer: your settings stay.
+
+Uninstall it under Settings, Apps. That keeps the wallpapers you made, in
+`%APPDATA%\synxengine\projects`.
+
 ## Build it
 
 You need [Rust](https://rustup.rs) 1.100 or later and a C compiler: the Visual Studio C++ build
@@ -66,9 +78,6 @@ cargo build --release --workspace
 cargo run --release -p xtask -- dist
 .\dist\synxengine-setup.exe
 ```
-
-The installer needs no admin rights. It is not signed, so Windows may warn about it. Uninstalling
-keeps the wallpapers you made, in `%APPDATA%\synxengine\projects`.
 
 [How it works, and how to maintain it](docs/development.md)
 

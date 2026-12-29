@@ -6,13 +6,23 @@
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
 //! - `sheet <w>x<h> <out.bmp> <style> <piece>...` draws how pieces look on such a monitor. A style
 //!   is written as in the config file, for example `dots.0.51.131.0.0.100.`.
-use common::{BG, config::Fit, raster::Raster, reel::Reel, style::Style, thumbs};
+//! - `film <w>x<h> <style> <piece>` writes one loop to standard output as raw BGR0 frames at 10
+//!   per second, drawn as the wallpaper draws them. `tools/pictures.sh` pipes it to ffmpeg.
+use common::{
+    BG,
+    config::Fit,
+    raster::Raster,
+    reel::{Reel, apply_delta},
+    style::Style,
+    thumbs,
+};
 use engine::{Library, Piece, SCENES, Want, record, still};
 use std::{
     collections::HashMap,
     env,
     error::Error,
     fs,
+    io::Write,
     path::Path,
     sync::{
         Mutex,
@@ -33,7 +43,8 @@ fn main() -> Res<()> {
         ["record-all", size] => record_all(size, 1),
         ["record-all", size, every] => record_all(size, every.parse()?),
         ["sheet", size, out, style, ref pieces @ ..] => sheet(size, out, style, pieces),
-        _ => Err("usage: pack <upstream> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <style> <piece>...".into()),
+        ["film", size, style, piece] => film(size, style, piece),
+        _ => Err("usage: pack <upstream> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <style> <piece>... | film <w>x<h> <style> <piece>".into()),
     }
 }
 
@@ -272,6 +283,20 @@ fn sheet(size: &str, out: &str, style: &str, pieces: &[&str]) -> Res<()> {
     head.iter().for_each(|v| bmp.extend(v.to_le_bytes()));
     img.iter().for_each(|p| bmp.extend(p.to_le_bytes()));
     fs::write(out, bmp)?;
+    Ok(())
+}
+
+fn film(size: &str, style: &str, piece: &str) -> Res<()> {
+    let (w, h) = parse_size(size)?;
+    let style = Style::parse(style).ok_or("bad style")?;
+    let want = Want { w, h, fit: Fit::Auto, style, max_fps: 10, budget: Duration::ZERO };
+    let mut reel = record(&library()?, piece, &want, |_| ())?;
+    let (mut out, mut at) = (std::io::stdout().lock(), 0);
+    for _ in 0..reel.frames {
+        let bytes: Vec<u8> = paint(&reel, w as usize, h as usize).into_iter().flat_map(u32::to_le_bytes).collect();
+        out.write_all(&bytes)?;
+        apply_delta(&reel.deltas, &mut at, &mut reel.first, |_, _| ()).ok_or("damaged reel")?;
+    }
     Ok(())
 }
 

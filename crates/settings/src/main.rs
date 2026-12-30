@@ -1,28 +1,24 @@
-//! The wallpaper gallery, built with Rune. It runs only while it is open. Pick a picture, see it
-//! move on a drawing of your own monitors, and set it. The look follows yusatweaks.com and the
-//! controls devl.dev.
+//! The window of synxengine, built with Rune. It runs only while it is open. Pick a picture, see it
+//! move, and set it. The look follows synxclip and synxvoice, see `ui`.
 #![windows_subsystem = "windows"]
-mod backdrop;
 mod canvas;
 mod editor;
-mod liquid;
+mod pages;
 mod photo;
 mod preview;
+mod ui;
 
 use common::{
-    BG, HOST_CLASS, ICON, MSG_RELOAD, autostart,
-    config::{self, Config, Fit},
+    HOST_CLASS, ICON, MSG_RELOAD, autostart,
+    config::{self, Config},
     monitor::{Monitor, monitors, wide},
     project,
-    style::{Look, Style, clean_chars},
+    style::{Style, clean_chars},
     thumbs::{self, Thumbs},
+    update::{self, Report, Status},
 };
-use liquid::{LABEL, MONO, ROUND, Range, Theme, button, glass, metal, segments, slider, switch, theme};
 use preview::Job;
-use rune::{
-    App, AppSpec, Color, ColorScheme, CpuFirst, Cx, El, Family, Gradient, Pixels, ScrollSpec, TextEdit, TextStyle,
-    WindowOptions, col, el, row, text, text_input,
-};
+use rune::{App, AppSpec, ColorScheme, CpuFirst, Pixels, TextEdit, Titlebar, Tx};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -30,11 +26,11 @@ use std::{
     env,
     process::Command,
     ptr::null,
-    rc::Rc,
     sync::mpsc::{Sender, channel},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
+    Foundation::HWND,
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::*},
 };
@@ -44,32 +40,30 @@ static THUMBS: &[u8] = include_bytes!("../../../assets/thumbs.bin");
 static LOGO_RGBA: &[u8] = include_bytes!("../../../assets/logo.bin");
 const LOGO: (u32, u32) = (64, 48);
 static FONTS: &[&[u8]] = &[
-    include_bytes!("../fonts/Inter-Regular.ttf"),
-    include_bytes!("../fonts/Inter-Medium.ttf"),
-    include_bytes!("../fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../fonts/ArchivoRegular.ttf"),
+    include_bytes!("../fonts/ArchivoMedium.ttf"),
     include_bytes!("../fonts/ArchivoExpanded.ttf"),
+    include_bytes!("../fonts/ArchivoSemiExpanded.ttf"),
 ];
 const TITLE: &str = "synxengine";
-const WINDOW: (f32, f32) = (1120.0, 760.0);
-const HEADER: f32 = 64.0;
-const SIDE: f32 = 360.0;
-/// Gallery cards: columns, picture size, and the height of a row with its caption.
-const COLUMNS: usize = 3;
-const CARD: (f32, f32) = (224.0, 126.0);
-const CARD_ROW: f32 = 172.0;
-/// Categories that show before "More" is pressed.
-const SHOWN: usize = 4;
+/// The size of the window at first, and the smallest one.
+const WINDOW: (f32, f32) = (1280., 800.);
+const SMALLEST: (f32, f32) = (1040., 640.);
+/// The space for the drawn monitors.
+const DESK: (f32, f32) = (220., 124.);
 /// The category of pieces the user marked.
 const FAVORITES: &str = "Favourites";
 const MINE: &str = "My art";
-const GALLERY: usize = 0;
-const CREATE: usize = 1;
-const SETTINGS: usize = 2;
-/// Minutes between pieces, and their names.
-const CHANGES: [(u32, &str); 4] = [(0, "Off"), (15, "15 min"), (60, "1 hour"), (1440, "1 day")];
-/// The space for the drawn monitors.
-const DESK: (f32, f32) = (SIDE - 36.0, 206.0);
+/// Started by `State::reopen`: wait for the old window to close.
+const REOPEN: &str = "--reopen";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Wallpapers,
+    Look,
+    Create,
+    Settings,
+}
 
 struct Piece {
     slug: Cow<'static, str>,
@@ -89,15 +83,37 @@ impl Piece {
     }
 }
 
-/// One of the user's monitors, drawn in the side panel.
-struct Screen {
-    monitor: Monitor,
-    /// Position and size in the drawing.
-    at: (f32, f32),
-    size: (f32, f32),
+/// A picture in the window, and the thread that draws it.
+struct View {
+    size: (u32, u32),
     picture: Pixels,
     jobs: Sender<Option<Job>>,
     job: Option<Job>,
+}
+
+impl View {
+    fn new(size: (u32, u32)) -> View {
+        let picture = Pixels::new();
+        let (jobs, inbox) = channel();
+        let out = picture.clone();
+        std::thread::spawn(move || preview::run(inbox, out, Thumbs::new(THUMBS), minimised));
+        View { size, picture, jobs, job: None }
+    }
+
+    fn show(&mut self, job: Option<Job>) {
+        if self.job != job {
+            self.job.clone_from(&job);
+            _ = self.jobs.send(job);
+        }
+    }
+}
+
+/// One of the user's monitors, drawn on the large picture.
+struct Screen {
+    monitor: Monitor,
+    /// Position in the drawing.
+    at: (f32, f32),
+    view: View,
 }
 
 struct State {
@@ -107,28 +123,29 @@ struct State {
     category: Option<&'static str>,
     /// Every category shows, not only the first few.
     all_categories: bool,
+    /// What the target shows, playing in the full width of the window.
+    hero: View,
     screens: Vec<Screen>,
     /// The monitor being changed, or none for all of them.
     target: Option<usize>,
     query: TextEdit,
     /// The picture clicked last, to tell a double click.
     clicked: Option<(usize, Instant)>,
-    page: usize,
+    page: Page,
     editor: Option<Box<editor::Editor>>,
     handle: Option<rune::AppHandle<State>>,
     deleting: Option<String>,
     project_error: Option<&'static str>,
-    /// The side panel shows the finer settings of the look.
-    adjusting: bool,
     /// The user's own characters, as typed.
     chars: TextEdit,
-    /// The slider that is held.
-    held: Option<&'static str>,
     autostart: bool,
+    /// The wallpaper is on.
+    running: bool,
+    /// What the updater did last.
+    update: Option<Report>,
     /// What the wallpaper shows, and what is chosen here.
     saved: Config,
     draft: Config,
-    backdrop: Pixels,
     logo: Pixels,
     thumbs: RefCell<(Thumbs, HashMap<usize, Pixels>)>,
 }
@@ -151,22 +168,22 @@ impl State {
             categories,
             category: None,
             all_categories: false,
+            hero: View::new((0, 0)),
             screens: screens(),
             target: None,
             query: TextEdit::default(),
             clicked: None,
-            page: GALLERY,
+            page: Page::Wallpapers,
             editor: None,
             handle: None,
             deleting: None,
             project_error: None,
-            adjusting: false,
             chars: TextEdit::new(saved.style.chars.as_str()),
-            held: None,
             autostart: autostart::is_on(),
+            running: !host().is_null(),
+            update: Report::load(),
             draft: saved.clone(),
             saved,
-            backdrop: backdrop::paint(WINDOW.0 as usize, WINDOW.1 as usize, HEADER, 112.0),
             logo: Pixels::from_rgba(LOGO.0, LOGO.1, LOGO_RGBA.to_vec()),
             thumbs: RefCell::new((Thumbs::new(THUMBS), HashMap::new())),
         };
@@ -218,32 +235,44 @@ impl State {
         }
     }
 
-    /// Play the draft on the drawn monitors, where it changed.
+    /// Show the draft on the large picture and the drawn monitors, where it changed.
     fn preview(&mut self) {
-        if self.page != GALLERY {
-            return;
-        }
+        let shows = matches!(self.page, Page::Wallpapers | Page::Look);
+        // The large picture is wide, so it shows the piece as on a wide monitor. With all monitors
+        // chosen, that is the main one.
+        let wide = |i: &usize| self.screens[*i].monitor.area.w > self.screens[*i].monitor.area.h;
+        let main = self.screens.iter().position(|s| (s.monitor.area.x, s.monitor.area.y) == (0, 0));
+        let any = (0..self.screens.len()).find(wide);
+        let shape = self.target.filter(wide).or(main.filter(wide)).or(any).or(main).unwrap_or(0);
+        let main = self.target.or(main).unwrap_or(0);
+        let many = self.screens.len() > 1;
         for i in 0..self.screens.len() {
             let piece = self.slug_on(Some(i)).to_string();
             let index = self.piece(&piece).unwrap_or(0);
-            let s = &mut self.screens[i];
-            let job = Job {
-                piece,
-                index,
-                monitor: (s.monitor.area.w as u32, s.monitor.area.h as u32),
-                view: (s.size.0 as u32, s.size.1 as u32),
-                fit: self.draft.fit,
-                style: if project::is_project(&self.pieces[index].slug) {
-                    Style::default()
-                } else {
-                    self.draft.style.clone()
-                },
-                max_fps: self.draft.max_fps,
+            let (fit, max_fps) = (self.draft.fit, self.draft.max_fps);
+            let style = if project::is_project(&piece) { Style::default() } else { self.draft.style.clone() };
+            let areas = [i, shape].map(|n| self.screens[n].monitor.area).map(|a| (a.w as u32, a.h as u32));
+            let job = |view: (u32, u32), hero: bool| {
+                let (piece, style, monitor) = (piece.clone(), style.clone(), areas[usize::from(hero)]);
+                // A small monitor moves when the large picture shows another shape than it has.
+                let plays = hero || (i == main && i != shape);
+                (shows && view.0 > 0 && view.1 > 0).then_some(Job {
+                    piece,
+                    index,
+                    monitor,
+                    view,
+                    fit,
+                    style,
+                    max_fps,
+                    hero,
+                    plays,
+                })
             };
-            if s.job.as_ref() != Some(&job) {
-                s.job = Some(job.clone());
-                _ = s.jobs.send(Some(job));
+            if i == main {
+                self.hero.show(job(self.hero.size, true));
             }
+            let view = &mut self.screens[i].view;
+            view.show(job(view.size, false).filter(|_| many));
         }
     }
 
@@ -271,10 +300,25 @@ impl State {
         });
     }
 
+    /// Put the draft on the desktop. This also turns the wallpaper on.
     fn apply(&mut self) {
         self.sync();
         self.saved = self.draft.clone();
         self.save();
+        if !self.running {
+            self.power();
+        }
+    }
+
+    /// Turn the wallpaper on or off.
+    fn power(&mut self) {
+        let window = host();
+        if !window.is_null() {
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            self.running = false;
+        } else if let Ok(exe) = env::current_exe() {
+            self.running = Command::new(exe.with_file_name("synxengine.exe")).spawn().is_ok();
+        }
     }
 
     /// Looks take effect at once, on the desktop too.
@@ -292,16 +336,28 @@ impl State {
     }
 
     fn save(&self) {
-        if self.saved.save().is_err() {
-            return;
+        let window = host();
+        if self.saved.save().is_ok() && !window.is_null() {
+            unsafe { PostMessageW(window, MSG_RELOAD, 0, 0) };
         }
-        // SAFETY: plain window messages. A missing window is a null handle, which is checked.
-        let sent = unsafe {
-            let host = FindWindowW(wide(HOST_CLASS).as_ptr(), null());
-            !host.is_null() && PostMessageW(host, MSG_RELOAD, 0, 0) != 0
+    }
+
+    /// Look for a new version now, also when the user turned that off. The installer does it.
+    fn check_updates(&mut self) {
+        let exe = env::current_exe().map(|e| e.with_file_name(update::PROGRAM));
+        let status = match exe.and_then(|e| Command::new(e).args([update::CHECK, update::MANUAL]).spawn()) {
+            Ok(_) => Status::Checking,
+            Err(_) => Status::Failed("Only the installed app can update itself.".into()),
         };
-        if !sent && let Ok(exe) = env::current_exe() {
-            _ = Command::new(exe.with_file_name("synxengine.exe")).spawn();
+        self.update = Some(Report::new(status));
+    }
+
+    /// Close this window and open the version that was installed meanwhile.
+    fn reopen(&mut self, tx: &mut Tx) {
+        if let Ok(exe) = env::current_exe()
+            && Command::new(exe).arg(REOPEN).spawn().is_ok()
+        {
+            tx.quit();
         }
     }
 
@@ -348,7 +404,7 @@ impl State {
     }
 }
 
-/// Lay the monitors out as they stand on the desk, and start a player for each.
+/// Lay the monitors out as they stand on the desk, at the right side of their space.
 fn screens() -> Vec<Screen> {
     let list = monitors();
     let edge = |f: fn(&Monitor) -> i32| list.iter().map(f);
@@ -356,18 +412,19 @@ fn screens() -> Vec<Screen> {
     let right = edge(|m| m.area.x + m.area.w).max().unwrap_or(1) - left;
     let bottom = edge(|m| m.area.y + m.area.h).max().unwrap_or(1) - top;
     let k = (DESK.0 / right as f32).min(DESK.1 / bottom as f32);
-    let start = ((DESK.0 - right as f32 * k) / 2.0, (DESK.1 - bottom as f32 * k) / 2.0);
+    let start = DESK.0 - right as f32 * k;
     let place = |m: Monitor| {
-        let picture = Pixels::new();
-        let (jobs, inbox) = channel();
-        let out = picture.clone();
-        std::thread::spawn(move || preview::run(inbox, out, Thumbs::new(THUMBS), minimised));
         // Leave room for a frame and a gap around each picture.
-        let at = (start.0 + (m.area.x - left) as f32 * k + 5.0, start.1 + (m.area.y - top) as f32 * k + 5.0);
-        let size = ((m.area.w as f32 * k - 10.0).round(), (m.area.h as f32 * k - 10.0).round());
-        Screen { monitor: m, at, size, picture, jobs, job: None }
+        let at = (start + (m.area.x - left) as f32 * k + 3., (m.area.y - top) as f32 * k + 3.);
+        let size = [m.area.w, m.area.h].map(|n| (n as f32 * k - 6.).round().max(1.) as u32);
+        Screen { monitor: m, at, view: View::new(size.into()) }
     };
     list.iter().cloned().map(place).collect()
+}
+
+/// The hidden window of the wallpaper, or null while it is off.
+fn host() -> HWND {
+    unsafe { FindWindowW(wide(HOST_CLASS).as_ptr(), null()) }
 }
 
 /// Rune does not take the window icon from the exe.
@@ -389,477 +446,6 @@ fn minimised() -> bool {
     }
 }
 
-fn title(size: f32) -> TextStyle {
-    TextStyle::new(size, 600.0).tracking(size * -0.035)
-}
-
-fn body(size: f32) -> TextStyle {
-    TextStyle::new(size, 500.0).tracking(size * -0.02)
-}
-
-fn header(s: &State, t: Theme) -> El {
-    // The glass S is the first letter of the name. Font and sizes are those of synxclip.
-    let mark = el().size(29.0, 29.0 * LOGO.1 as f32 / LOGO.0 as f32).pixels(&s.logo);
-    let letters = TextStyle::new(20.5, 500.0).family(Family::Named("Archivo Expanded")).tracking(-0.45);
-    let word = text("ynxengine").font(letters).color(t.fg);
-    let logo = row().gap(2.0).center_y().label(TITLE).child(mark).child(word);
-    let tabs = ["Gallery", "Create", "Settings"].map(String::from);
-    let tabs = segments("tabs", "Page", &tabs, s.page, t, State::page);
-    let search = row().w(240.0).h(38.0).px(14.0).center_y().radius(12.0).fill(t.soft).border(1.0, t.line).child(
-        text_input(&s.query, body(14.0))
-            .key("query")
-            .label("Search wallpapers")
-            .single_line()
-            .grow(1.0)
-            .color(t.fg)
-            .placeholder("Search wallpapers", t.faint)
-            .on_edit(|s: &mut State| &mut s.query),
-    );
-    let side = || row().w(300.0).center_y();
-    let right = if s.page != GALLERY { side() } else { side().justify_end().child(search) };
-    row().w_full().h(HEADER).px(20.0).center_y().justify_between().child(side().child(logo)).child(tabs).child(right)
-}
-
-fn categories(s: &State, t: Theme) -> El {
-    let chip = |name: Option<&'static str>, count: usize| {
-        let on = s.category == name;
-        let label = name.unwrap_or("All");
-        row()
-            .key(label)
-            .role("tab")
-            .label(label)
-            .checked(on)
-            .focusable(true)
-            .focus_ring(2.0, 0.0, t.tint)
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .center_y()
-            .radius(ROUND)
-            .fill(if on { t.primary[1].alpha(0.28) } else { Color::TRANSPARENT })
-            .hover(t.soft)
-            .on_press(move |s: &mut State| (s.category, s.all_categories) = (name, false))
-            .child(text(label).font(LABEL).color(if on { t.fg } else { t.muted }))
-            .child(text(count.to_string()).font(MONO).color(if on { t.tint } else { t.faint }))
-    };
-    // Nothing here scrolls sideways, because a mouse wheel cannot. Closed, one line holds the
-    // largest categories and always the chosen one.
-    let count = s.pieces.iter().filter(|p| p.category == MINE).count();
-    let shown = SHOWN - usize::from(count > 0);
-    let mut names = s.categories.clone();
-    if !s.all_categories {
-        if let Some(at) = names.iter().position(|c| Some(c.0) == s.category)
-            && at >= shown
-        {
-            names.swap(at, shown - 1);
-        }
-        names.truncate(shown);
-    }
-    let more = row()
-        .key("more")
-        .role("button")
-        .label("All categories")
-        .checked(s.all_categories)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, t.tint)
-        .h(32.0)
-        .px(12.0)
-        .center()
-        .radius(ROUND)
-        .border(1.0, t.line)
-        .hover(t.soft)
-        .on_press(|s: &mut State| s.all_categories = !s.all_categories)
-        .child(text(if s.all_categories { "Less" } else { "More" }).font(LABEL).color(t.fg));
-    let first = row().w_full().flex_wrap().gap(4.0).child(chip(None, s.pieces.len()));
-    let first = first.child(chip(Some(FAVORITES), s.saved.favorites.len()));
-    let first = if count > 0 { first.child(chip(Some(MINE), count)) } else { first };
-    let chips = names.into_iter().fold(first, |r, (name, n)| r.child(chip(Some(name), n)));
-    chips.child(more)
-}
-
-/// How wallpapers are drawn: halftone dots, characters, digits and so on.
-fn looks(s: &State, t: Theme) -> El {
-    let chip = |look: Look| {
-        let on = s.draft.style.look == look && s.draft.style.chars.is_empty();
-        let (label, sample, key) = look.names();
-        let mut chip = row()
-            .key(key)
-            .role("radio")
-            .label(label)
-            .checked(on)
-            .focusable(true)
-            .focus_ring(2.0, 0.0, t.tint)
-            .h(32.0)
-            .px(12.0)
-            .gap(7.0)
-            .center_y()
-            .radius(10.0)
-            .fill(if on { t.primary[1].alpha(0.28) } else { t.soft })
-            .hover(t.soft)
-            .on_press(move |s: &mut State| {
-                s.chars = TextEdit::default();
-                s.restyle(|style| (style.look, style.chars) = (look, String::new()));
-            });
-        if !sample.is_empty() {
-            chip = chip.child(text(sample).font(MONO).color(if on { t.tint } else { t.faint }));
-        }
-        chip.child(text(label).font(LABEL).color(if on { t.fg } else { t.muted }))
-    };
-    let adjust = row()
-        .key("adjust")
-        .role("button")
-        .label("Adjust the look")
-        .checked(s.adjusting)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, t.tint)
-        .h(32.0)
-        .px(12.0)
-        .center()
-        .radius(10.0)
-        .fill(if s.adjusting { t.primary[1].alpha(0.28) } else { Color::TRANSPARENT })
-        .border(1.0, t.line)
-        .hover(t.soft)
-        .on_press(|s: &mut State| s.adjusting = !s.adjusting)
-        .child(text("Adjust").font(LABEL).color(t.fg));
-    Look::ALL.into_iter().fold(row().w_full().flex_wrap().gap(6.0), |r, l| r.child(chip(l))).child(adjust)
-}
-
-/// The finer settings of the look, in the side panel.
-fn adjustments(s: &State, t: Theme) -> El {
-    let style = &s.draft.style;
-    let line = |name: &'static str, control: El| {
-        let label = text(name).font(body(13.0)).color(t.muted);
-        row().w_full().h(36.0).center_y().justify_between().child(label).child(control)
-    };
-    let amount = |key: &'static str, name: &'static str, value: u32, range: Range, set: fn(&mut Style, u32)| {
-        let held = s.held == Some(key);
-        let control = slider(key, name, value, range, held, t, move |s: &mut State, v, held| {
-            s.held = held.then_some(key);
-            set(&mut s.draft.style, v);
-            if !held {
-                s.restyle(|style| set(style, v));
-            }
-        });
-        let number = row().w(38.0).justify_end().child(text(format!("{value}%")).font(MONO).color(t.faint));
-        line(name, row().center_y().gap(8.0).child(control).child(number))
-    };
-    let speeds = [50, 100, 200];
-    let speed = speeds.iter().position(|&v| v == style.speed).unwrap_or(1);
-    let names = ["0.5x", "1x", "2x"].map(String::from);
-    let chars = row().w(150.0).h(34.0).px(12.0).center_y().radius(10.0).fill(t.soft).border(1.0, t.line).child(
-        text_input(&s.chars, TextStyle::new(13.0, 400.0).mono())
-            .key("chars")
-            .label("Your own characters")
-            .single_line()
-            .grow(1.0)
-            .color(t.fg)
-            .placeholder(".oO@", t.faint)
-            .on_edit(|s: &mut State| &mut s.chars)
-            .on_input_change(|s: &mut State, _| {
-                let chars = clean_chars(&s.chars.text);
-                s.restyle(|style| style.chars = chars.clone());
-            }),
-    );
-    let reset = row()
-        .key("reset")
-        .role("button")
-        .label("Reset the look")
-        .focusable(true)
-        .hover(t.soft)
-        .radius(6.0)
-        .px(6.0)
-        .on_press(|s: &mut State| {
-            s.chars = TextEdit::default();
-            s.restyle(|style| *style = Style::default());
-        })
-        .child(text("Reset").font(body(13.0)).color(t.tint));
-    col()
-        .w_full()
-        .gap(2.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text("Adjust the look").font(title(18.0)).color(t.fg))
-                .child(reset),
-        )
-        .child(el().h(6.0))
-        .child(amount(
-            "contrast",
-            "Contrast",
-            style.contrast,
-            Range { min: 0, max: 100, step: 5, width: 150.0 },
-            |s, v| s.contrast = v,
-        ))
-        .child(amount("dot", "Dot size", style.dot_size, Range { min: 15, max: 140, step: 5, width: 150.0 }, |s, v| {
-            s.dot_size = v
-        }))
-        .child(amount(
-            "density",
-            "Density",
-            style.density,
-            Range { min: 50, max: 300, step: 10, width: 150.0 },
-            |s, v| s.density = v,
-        ))
-        .child(line("Your characters", chars))
-        .child(line(
-            "One colour",
-            switch("mono", "One colour", style.one_color, t, |s: &mut State| s.restyle(|x| x.one_color = !x.one_color)),
-        ))
-        .child(line(
-            "Redraw text too",
-            switch("text", "Redraw text too", style.restyle_text, t, |s: &mut State| {
-                s.restyle(|x| x.restyle_text = !x.restyle_text);
-            }),
-        ))
-        .child(el().h(4.0))
-        .child(line(
-            "Speed",
-            segments("speed", "Speed", &names, speed, t, move |s: &mut State, i| s.restyle(|x| x.speed = speeds[i])),
-        ))
-}
-
-fn card(s: &State, index: usize, t: Theme) -> El {
-    let p = &s.pieces[index];
-    let slug = p.slug.as_ref();
-    let chosen = s.slug_on(s.target) == slug;
-    let live = s.saved.piece == slug || s.saved.monitors.values().any(|v| v == slug);
-    let ring = if chosen { t.primary[0] } else { t.line };
-    let frame = el()
-        .size(CARD.0, CARD.1)
-        .absolute(0.0, 0.0)
-        .radius(12.0)
-        .border(if chosen { 2.5 } else { 1.0 }, ring)
-        .hover(t.fg.alpha(0.08));
-    let mut picture = el().size(CARD.0, CARD.1).radius(12.0).pixels(&s.thumb(index)).child(frame);
-    if live {
-        let badge = row().absolute(8.0, 8.0).h(22.0).px(9.0).center().radius(ROUND).fill(t.on_primary.alpha(0.86));
-        picture = picture.child(badge.child(text("On your desktop").font(body(11.0)).color(t.primary[0])));
-    }
-    let marked = s.saved.favorites.iter().any(|f| f == slug);
-    let heart = row()
-        .key("heart")
-        .role("button")
-        .label("Favourite")
-        .checked(marked)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, t.tint)
-        .absolute(CARD.0 - 36.0, 6.0)
-        .size(30.0, 30.0)
-        .center()
-        .radius(ROUND)
-        .fill(t.on_primary.alpha(if marked { 0.86 } else { 0.5 }))
-        .hover(t.line)
-        .on_press(move |s: &mut State| s.mark(&s.pieces[index].slug.clone()))
-        .child(text(if marked { "\u{2665}" } else { "\u{2661}" }).font(TextStyle::new(17.0, 400.0)).color(if marked {
-            t.primary[0]
-        } else {
-            t.muted
-        }));
-    let picture = picture.child(heart);
-    col()
-        .key(p.slug.to_string())
-        .role("button")
-        .label(p.name.to_string())
-        .checked(chosen)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, t.tint)
-        .w(CARD.0)
-        .gap(9.0)
-        .on_press(move |s: &mut State| s.click(index))
-        .child(picture)
-        .child(text(p.name.to_string()).font(body(13.0)).color(if chosen { t.fg } else { t.muted }).truncate())
-}
-
-fn gallery(s: &State, t: Theme) -> El {
-    let found = Rc::new(s.found());
-    let empty = found.is_empty();
-    let keys = found.clone();
-    let rows = col().key("rows").w_full().virtual_rows(
-        found.len().div_ceil(COLUMNS),
-        CARD_ROW,
-        move |s: &State, i| s.pieces[keys[i * COLUMNS]].slug.to_string().into(),
-        move |s: &State, i| {
-            let line = found.iter().skip(i * COLUMNS).take(COLUMNS);
-            line.fold(row().h(CARD_ROW).pt(3.0).px(3.0).gap(8.0), |r, &p| r.child(card(s, p, t)))
-        },
-    );
-    let nothing = if s.category == Some(FAVORITES) && s.query.text.is_empty() {
-        "Press the heart on a picture to keep it here."
-    } else {
-        "No wallpaper matches that search."
-    };
-    let grid = if empty {
-        el().w_full().grow(1.0).center().child(text(nothing).font(body(14.0)).color(t.faint))
-    } else {
-        col().key("grid").w_full().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).child(rows)
-    };
-    let mut list = col().grow(1.0).h_full().gap(10.0).child(categories(s, t));
-    if s.category != Some(MINE) && !project::is_project(s.slug_on(s.target)) {
-        list = list.child(looks(s, t))
-    }
-    list.child(grid)
-}
-
-/// The user's monitors as they stand, each playing what it would show. Press one to change it.
-fn desk(s: &State, t: Theme) -> El {
-    let mut desk = el().size(DESK.0, DESK.1);
-    for (i, screen) in s.screens.iter().enumerate() {
-        let (w, h) = screen.size;
-        let on = s.target.is_none_or(|n| n == i);
-        let number = row()
-            .absolute(9.0, 9.0)
-            .size(18.0, 18.0)
-            .center()
-            .radius(6.0)
-            .fill(t.on_primary.alpha(0.8))
-            .child(text((i + 1).to_string()).font(body(11.0)).color(t.fg));
-        desk = desk.child(
-            el().key(format!("screen-{i}"))
-                .role("button")
-                .label(format!("Monitor {}", i + 1))
-                .focusable(true)
-                .size(w + 6.0, h + 6.0)
-                .absolute(screen.at.0 - 3.0, screen.at.1 - 3.0)
-                .radius(8.0)
-                .fill(Color::srgb(BG))
-                .border(2.0, if on { t.primary[1] } else { t.track })
-                .on_press(move |s: &mut State| s.target = Some(i))
-                .child(el().size(w, h).absolute(3.0, 3.0).radius(5.0).pixels(&screen.picture))
-                .child(number),
-        );
-    }
-    desk
-}
-
-fn panel(s: &State, t: Theme) -> El {
-    let mut side = glass(18.0, t).w(SIDE).h_full().padding(18.0).gap(16.0).child(desk(s, t));
-    let Some(p) = s.piece(s.slug_on(s.target)).map(|i| &s.pieces[i]) else { return side };
-    if s.screens.len() > 1 && (!s.adjusting || p.category == MINE) {
-        let mut names = vec!["All monitors".to_string()];
-        names.extend((1..=s.screens.len()).map(|n| n.to_string()));
-        let target = s.target.map_or(0, |i| i + 1);
-        let pick = segments("target", "Show on", &names, target, t, |s: &mut State, i| s.target = i.checked_sub(1));
-        side = side.child(row().w_full().justify_center().child(pick));
-    }
-    let name = text(p.name.to_string())
-        .font(title(24.0))
-        .color(t.fg)
-        .text_gradient(Gradient::vertical(Color::srgb(0xffffff), Color::srgb(0xc8bfc4)));
-    let words = col()
-        .w_full()
-        .gap(8.0)
-        .child(name)
-        .child(text(p.category).font(MONO).color(t.tint))
-        .child(text(p.note).font(body(13.0).lh(19.0)).color(t.muted).w(DESK.0).max_lines(4));
-    let set = if s.draft == s.saved {
-        row()
-            .key("set")
-            .w_full()
-            .h(48.0)
-            .center()
-            .radius(16.0)
-            .border(1.0, t.line)
-            .child(text("On your desktop").font(body(15.0)).color(t.tint))
-    } else {
-        metal("set", "Set as wallpaper", t, State::apply).w_full().justify_between()
-    };
-    if p.category == MINE {
-        side = side.child(words).child(el().grow(1.));
-        if let Some(error) = s.project_error {
-            side = side.child(text(error).font(body(13.)).color(t.tint))
-        }
-        return side.child(editor::actions(s, t)).child(set);
-    }
-    if s.adjusting {
-        return side.child(adjustments(s, t)).child(el().grow(1.0)).child(set);
-    }
-    side.child(words)
-        .child(el().grow(1.0))
-        .child(set)
-        .child(button("surprise", "Surprise me", t, State::surprise).w_full().justify_center())
-}
-
-/// One setting: what it does in plain words, and its control.
-fn setting(name: &'static str, about: &'static str, control: El, t: Theme) -> El {
-    let words = col()
-        .gap(5.0)
-        .child(text(name).font(body(15.0)).color(t.fg))
-        .child(text(about).font(body(13.0)).color(t.faint));
-    let line = row().w_full().h(74.0).px(24.0).center_y().justify_between();
-    glass(16.0, t).w_full().child(line.child(words).child(control))
-}
-
-fn settings(s: &State, t: Theme) -> El {
-    let names = ["Auto", "Fill", "Whole"].map(String::from);
-    let chosen = Fit::ALL.iter().position(|&f| f == s.saved.fit).unwrap_or(0);
-    let fit = segments("fit", "Picture fit", &names, chosen, t, |s: &mut State, i| {
-        s.change(|c| c.fit = Fit::ALL[i]);
-    });
-    let range = Range { min: 5, max: 30, step: 5, width: 200.0 };
-    let rate = s.draft.max_fps;
-    let fps = slider("fps", "Frames per second", rate, range, s.held == Some("fps"), t, |s: &mut State, v, held| {
-        (s.draft.max_fps, s.held) = (v, held.then_some("fps"));
-        if !held {
-            s.change(|c| c.max_fps = v);
-        }
-    });
-    let fps = row().center_y().gap(14.0).child(text(rate.to_string()).font(LABEL).color(t.fg)).child(fps);
-    let battery = switch("battery", "Pause on battery", s.saved.pause_on_battery, t, |s: &mut State| {
-        let on = !s.saved.pause_on_battery;
-        s.change(|c| c.pause_on_battery = on);
-    });
-    let start = switch("autostart", "Start with Windows", s.autostart, t, |s: &mut State| {
-        autostart::set(!s.autostart);
-        s.autostart = autostart::is_on();
-    });
-    let names = CHANGES.map(|c| c.1.to_string());
-    let chosen = CHANGES.iter().position(|c| c.0 == s.saved.change_every).unwrap_or(0);
-    let every = segments("change", "Change the wallpaper", &names, chosen, t, |s: &mut State, i| {
-        s.change(|c| c.change_every = CHANGES[i].0);
-    });
-    let from = switch("only", "Only favourites", s.saved.only_favorites, t, |s: &mut State| {
-        let on = !s.saved.only_favorites;
-        s.change(|c| c.only_favorites = on);
-    });
-    let list = col()
-        .w(720.0)
-        .gap(10.0)
-        .child(text("Settings").font(title(28.0)).color(t.fg))
-        .child(el().h(4.0))
-        .child(setting(
-            "Picture fit",
-            "Auto re-arranges scenes for each monitor. Fill crops. Whole adds a border.",
-            fit,
-            t,
-        ))
-        .child(setting("Frames per second", "Lower uses less power.", fps, t))
-        .child(setting("Change the wallpaper", "Picks another one by itself.", every, t))
-        .child(setting("Only favourites", "Changes only between pictures you marked with a heart.", from, t))
-        .child(setting("Pause on battery", "Holds the picture still while a laptop is unplugged.", battery, t))
-        .child(setting("Start with Windows", "Shows your wallpaper after you sign in.", start, t));
-    row().w_full().grow(1.0).pt(28.0).justify_center().child(list)
-}
-
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = theme();
-    let page = if s.page == CREATE {
-        editor::view(s, t)
-    } else if s.page == SETTINGS {
-        settings(s, t)
-    } else {
-        row().w_full().grow(1.0).min_h(0.0).padding(20.0).gap(20.0).child(gallery(s, t)).child(panel(s, t))
-    };
-    col()
-        .w_full()
-        .h_full()
-        .fill(Color::srgb(0x040003))
-        .child(el().size(WINDOW.0, WINDOW.1).absolute(0.0, 0.0).pixels(&s.backdrop))
-        .child(header(s, t))
-        .child(page)
-}
-
 /// Two galleries would each keep their own settings and overwrite those of the other.
 fn already_open() -> bool {
     unsafe {
@@ -874,33 +460,40 @@ fn already_open() -> bool {
 }
 
 fn main() {
+    if env::args().any(|a| a == REOPEN) {
+        let open = || unsafe { !FindWindowW(null(), wide(TITLE).as_ptr()).is_null() };
+        (0..100).take_while(|_| open()).for_each(|_| std::thread::sleep(Duration::from_millis(50)));
+    }
     if already_open() {
         return;
     }
     config::migrate();
-    let spec =
-        AppSpec { families: ("Inter", "Geist Mono"), fonts: FONTS, ..AppSpec::new(TITLE, WINDOW, State::new, view) };
-    let mut options = WindowOptions::default();
-    options.resizable = false;
+    let mut spec = AppSpec::new(TITLE, WINDOW, State::new, pages::view);
+    (spec.families, spec.fonts, spec.min_size) = (("Archivo, Segoe UI", "Consolas"), FONTS, Some(SMALLEST));
     let app = App::new(spec);
     let handle = app.handle();
     let ui = handle.clone();
     handle.update(move |s, _| s.handle = Some(ui));
     std::thread::spawn(move || {
-        let changed = || std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok();
-        let mut last = changed();
+        let changed = |file| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        let look = || (changed(config::config_path()), changed(update::path()), !host().is_null());
+        let mut last = look();
         loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let now = changed();
+            std::thread::sleep(Duration::from_millis(500));
+            let now = look();
             if now != last {
                 last = now;
-                handle.update_if(|s: &mut State, _| s.sync());
+                handle.update(|s: &mut State, _| {
+                    s.sync();
+                    s.running = !host().is_null();
+                    s.update = Report::load();
+                });
             }
         }
     });
     app.cpu_first(CpuFirst::Only)
         .color_scheme(ColorScheme::Dark)
-        .window_options(options)
+        .titlebar(Titlebar::new(pages::BAR).controls(false))
         .on_window(|_| set_icon())
         .run();
 }

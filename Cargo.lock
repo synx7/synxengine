@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "synxengine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-manifest",
  "embed-resource",
@@ -857,14 +857,14 @@ dependencies = [
 
 [[package]]
 name = "synxengine-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "synxengine-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc",
  "synxengine-common",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "synxengine-settings"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-resource",
  "rune",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "synxengine-setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-manifest",
  "embed-resource",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "synxengine-common",
  "synxengine-engine",

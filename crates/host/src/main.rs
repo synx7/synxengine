@@ -7,11 +7,12 @@ mod desktop;
 mod player;
 
 use common::{
-    HOST_CLASS, ICON, MSG_RECORDED, MSG_RELOAD, autostart,
+    HOST_CLASS, ICON, MSG_CHECKED, MSG_RECORDED, MSG_RELOAD, autostart,
     config::{self, Config, Fit, cache_dir, early_path, reel_path},
     monitor::{Monitor, monitors, wide},
     reel::Reel,
     style::Style,
+    update,
 };
 use player::Player;
 use std::{
@@ -40,12 +41,16 @@ use windows_sys::w;
 
 static LIBRARY: &[u8] = include_bytes!("../../../assets/library.bin");
 
+/// `common` has the other messages.
 const MSG_TRAY: u32 = WM_APP + 3;
-/// Timers: the regular check, the one right after windows changed, and the one that waits for the
-/// screen resolution to settle.
+/// Timers: the regular check, the one right after windows changed, the one that waits for the screen
+/// resolution to settle, and the one for the next look at GitHub.
 const WATCH: usize = 1;
 const SOON: usize = 2;
 const RESIZED: usize = 3;
+const UPDATE: usize = 4;
+/// Seconds until the first look for an update, the next one, and one after a failure.
+const UPDATES: [u32; 3] = [15, 6 * 3600, 3600];
 const SETTINGS: usize = 1;
 const SHUFFLE: usize = 2;
 const PAUSE: usize = 3;
@@ -270,6 +275,7 @@ fn run(gallery: bool) {
         with(|a| {
             a.tray(NIM_ADD);
             a.rebuild(true);
+            a.update_in(UPDATES[0]);
         });
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -381,6 +387,17 @@ impl App {
         }
     }
 
+    /// Look for an update after this many seconds, if the user wants that.
+    fn update_in(&self, seconds: u32) {
+        unsafe {
+            if self.config.updates {
+                SetCoalescableTimer(self.hwnd, UPDATE, seconds * 1000, None, seconds * 100);
+            } else {
+                KillTimer(self.hwnd, UPDATE);
+            }
+        }
+    }
+
     fn tray(&self, action: u32) {
         unsafe {
             let mut d: NOTIFYICONDATAW = std::mem::zeroed();
@@ -459,14 +476,17 @@ fn on_battery() -> bool {
 }
 
 fn run_self(arg: &str) {
-    if let Ok(exe) = env::current_exe() {
-        _ = Command::new(exe).arg(arg).spawn();
-    }
+    run_next("synxengine.exe", &[arg]);
 }
 
 fn open_settings() {
+    run_next("synxengine-settings.exe", &[]);
+}
+
+/// Run a program from the folder of this one.
+fn run_next(name: &str, args: &[&str]) {
     if let Ok(exe) = env::current_exe() {
-        _ = Command::new(exe.with_file_name("synxengine-settings.exe")).spawn();
+        _ = Command::new(exe.with_file_name(name)).args(args).spawn();
     }
 }
 
@@ -514,10 +534,20 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if wp != WATCH {
                 unsafe { KillTimer(hwnd, wp) };
             }
-            with(|a| if wp == RESIZED { a.rebuild(false) } else { a.watch() });
+            with(|a| match wp {
+                RESIZED => a.rebuild(false),
+                UPDATE => {
+                    // The installer looks, in its own process. It says when it is done. Until then,
+                    // assume that it failed.
+                    run_next(update::PROGRAM, &[update::CHECK]);
+                    a.update_in(UPDATES[2]);
+                }
+                _ => a.watch(),
+            });
         }
         WM_DISPLAYCHANGE => unsafe { _ = SetTimer(hwnd, RESIZED, 700, None) },
         MSG_RECORDED => with(|a| a.load(false)),
+        MSG_CHECKED => with(|a| a.update_in(UPDATES[1])),
         MSG_RELOAD => with(|a| {
             let new = Config::load();
             if (&new.piece, &new.monitors, new.change_every)
@@ -525,7 +555,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             {
                 a.picked = Instant::now();
             }
+            let updates = new.updates != a.config.updates;
             a.config = new;
+            if updates {
+                a.update_in(UPDATES[0]);
+            }
             // Moving a slider asks for one recording after another. Only the last one counts.
             WANTED.fetch_add(1, Ordering::Relaxed);
             RECORDERS.lock().unwrap().drain(..).for_each(|mut child| _ = child.kill());

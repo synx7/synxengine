@@ -1,6 +1,14 @@
 //! Create keeps a separate draft. Only choosing a saved piece can change the desktop.
-use super::*;
-use common::project::{MOTIONS, PALETTES, Project, SOURCES};
+use super::{pages::EDGE, ui::*, *};
+use common::{
+    project::{MOTIONS, PALETTES, Project, SOURCES},
+    style::Look,
+};
+use rune::{Color, El, ScrollSpec, col, el, row, text_input};
+
+/// The colour of each palette. The first one is a mix.
+const SWATCHES: [u32; 6] = [0xab7bff, 0xff5fb0, 0x5ac1ff, 0xffa333, 0x42f4b2, 0xffffff];
+const SPEEDS: [(u32, &str); 3] = [(50, "Half speed"), (100, "Normal"), (200, "Double")];
 
 pub(super) struct Editor {
     art: Project,
@@ -8,11 +16,18 @@ pub(super) struct Editor {
     caption: TextEdit,
     chars: TextEdit,
     portrait: bool,
+    /// The space for the preview, in pixels.
+    stage: (u32, u32),
     preview: Pixels,
     jobs: Option<Sender<canvas::Job>>,
     message: String,
     suspended: Option<photo::Suspended>,
     importing: bool,
+}
+
+/// One clear pixel. A picture without any does not show up when its first pixels arrive.
+fn blank() -> Pixels {
+    Pixels::from_rgba(1, 1, vec![0; 4])
 }
 
 impl Editor {
@@ -24,7 +39,8 @@ impl Editor {
             chars: TextEdit::default(),
             art,
             portrait: false,
-            preview: Pixels::new(),
+            stage: (0, 0),
+            preview: blank(),
             jobs: None,
             message: String::new(),
             suspended: None,
@@ -32,8 +48,11 @@ impl Editor {
         }
     }
 
+    /// The largest picture in the shape of a monitor that fits the space.
     fn size(&self) -> (u32, u32) {
-        if self.portrait { (207, 368) } else { (672, 378) }
+        let (across, down) = if self.portrait { (9, 16) } else { (16, 9) };
+        let n = (self.stage.0 / across).min(self.stage.1 / down);
+        (n * across, n * down)
     }
 
     fn load(&mut self, art: Project) {
@@ -51,24 +70,20 @@ impl State {
         self.editor.get_or_insert_with(|| Box::new(Editor::new()))
     }
 
-    pub(super) fn page(&mut self, page: usize) {
+    /// The piece on the large picture was made in Create, and keeps its own look.
+    pub(super) fn keeps_look(&self) -> bool {
+        project::is_project(self.slug_on(self.target))
+    }
+
+    pub(super) fn open(&mut self, page: Page) {
         if page == self.page {
             return;
         }
         self.page = page;
-        self.held = None;
         self.clicked = None;
         self.deleting = None;
-        if page == GALLERY {
-            self.preview();
-        } else {
-            for screen in &mut self.screens {
-                if screen.job.take().is_some() {
-                    _ = screen.jobs.send(None)
-                }
-            }
-        }
-        if page == CREATE {
+        self.preview();
+        if page == Page::Create {
             let e = self.editor_mut();
             if let Some(photo) = e.suspended.take() {
                 e.art.image = photo.restore();
@@ -81,7 +96,7 @@ impl State {
         } else if let Some(e) = &mut self.editor {
             // The thread owns the raster and loop. Disconnect it and release the displayed frame.
             e.jobs = None;
-            e.preview = Pixels::new();
+            e.preview = blank();
             if let Some(img) = &e.art.image
                 && let Ok(temp) = photo::Suspended::store(img)
             {
@@ -96,18 +111,17 @@ impl State {
     }
 
     fn render_art(&mut self, play: bool) {
-        if self.page != CREATE {
+        if self.page != Page::Create {
             return;
         }
-        let e = self.editor.as_mut().unwrap();
+        let (fit, fps) = (self.saved.fit, self.saved.max_fps);
+        let e = self.editor_mut();
+        if e.size().0 == 0 {
+            return;
+        }
         e.art.caption = e.caption.text.chars().filter(|c| !c.is_control()).take(64).collect();
         e.art.style.chars = clean_chars(&e.chars.text);
-        let job = canvas::Job {
-            art: e.art.clone(),
-            size: e.size(),
-            fit: self.saved.fit,
-            fps: if play { self.saved.max_fps.min(10) } else { 0 },
-        };
+        let job = canvas::Job { art: e.art.clone(), size: e.size(), fit, fps: if play { fps.min(10) } else { 0 } };
         let tx = e.jobs.get_or_insert_with(|| canvas::start(e.preview.clone()));
         _ = tx.send(job);
     }
@@ -124,7 +138,7 @@ impl State {
             handle.update(move |s, _| {
                 let Some(e) = s.editor.as_mut() else { return };
                 e.importing = false;
-                if s.page != CREATE {
+                if s.page != Page::Create {
                     return;
                 }
                 match result {
@@ -168,10 +182,9 @@ impl State {
         self.query = TextEdit::default();
         self.category = Some(MINE);
         self.all_categories = false;
-        self.adjusting = false;
         self.editor = None;
         self.choose(&slug);
-        self.page(GALLERY);
+        self.open(Page::Wallpapers);
     }
 
     fn edit_art(&mut self) {
@@ -180,7 +193,7 @@ impl State {
             return;
         };
         self.editor_mut().load(art);
-        self.page(CREATE);
+        self.open(Page::Create);
     }
 
     fn delete_art(&mut self) {
@@ -212,264 +225,251 @@ impl State {
     }
 }
 
-pub(super) fn actions(s: &State, t: Theme) -> El {
+/// What can be done with the user's own piece, next to the main button.
+pub(super) fn actions(s: &State, line: El) -> El {
     let id = s.slug_on(s.target);
-    let mut group = row().w_full().gap(8.).center_y();
-    if s.deleting.as_deref() == Some(id) {
-        group = group.child(button("cancel", "Cancel", t, |s: &mut State| s.deleting = None));
+    let deleting = s.deleting.as_deref() == Some(id);
+    let used = s.saved.piece == id || s.saved.monitors.values().any(|v| v == id);
+    let line = if used {
+        line
+    } else if deleting {
+        line.child(link("cancel", "Keep it", false, |s, _| s.deleting = None)).child(link(
+            "delete",
+            "Delete for good",
+            true,
+            |s, _| s.delete_art(),
+        ))
     } else {
-        group = group.child(button("edit", "Edit a copy", t, State::edit_art).grow(1.).justify_center());
-    }
-    if s.saved.piece != id && !s.saved.monitors.values().any(|v| v == id) {
-        let label = if s.deleting.as_deref() == Some(id) { "Confirm delete" } else { "Delete" };
-        group = group.child(button("delete", label, t, State::delete_art));
-    }
-    group
+        line.child(link("delete", "Delete", false, |s, _| s.delete_art()))
+    };
+    if deleting { line } else { line.child(link("edit", "Edit a copy", true, |s, _| s.edit_art())) }
 }
 
-fn input(
-    key: &'static str,
-    label: &'static str,
-    width: f32,
-    get: fn(&mut State) -> &mut TextEdit,
-    value: &TextEdit,
-    t: Theme,
-) -> El {
-    row().w(width).h(36.).px(12.).radius(10.).center_y().fill(t.soft).border(1., t.line).child(
-        text_input(value, body(14.))
-            .key(key)
-            .label(label)
-            .single_line()
-            .grow(1.)
-            .color(t.fg)
-            .placeholder(label, t.faint)
-            .on_edit(get)
-            .on_input_change(move |s: &mut State, _| {
-                s.editor_mut().message.clear();
-                if key != "art-name" {
-                    s.refresh_art()
-                }
-            }),
-    )
-}
-
-fn chip(label: &'static str, on: bool, t: Theme, press: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .key(label)
-        .role("button")
+fn input(key: &'static str, label: &'static str, get: fn(&mut State) -> &mut TextEdit, value: &TextEdit) -> El {
+    text_input(value, font(14.))
+        .key(key)
         .label(label)
-        .checked(on)
-        .focusable(true)
-        .focus_ring(2., 0., t.tint)
-        .h(32.)
-        .px(12.)
-        .center()
-        .radius(10.)
-        .hover(t.soft)
-        .fill(if on { t.primary[1].alpha(0.24) } else { t.soft })
-        .border(1., if on { t.primary[0].alpha(0.65) } else { t.line })
-        .on_press(press)
-        .child(text(label).font(body(13.)).color(if on { t.tint } else { t.muted }))
+        .single_line()
+        .grow(1.)
+        .color(c(WHITE))
+        .placeholder(label, c(DIM))
+        .on_edit(get)
+        .on_input_change(|s: &mut State, _| {
+            s.editor_mut().message.clear();
+            s.refresh_art()
+        })
 }
 
-fn controls(s: &State, t: Theme) -> El {
-    let e = s.editor.as_ref().unwrap();
+fn slider(name: &'static str, value: u32, range: (u32, u32), default: u32, set: fn(&mut State, u32, bool)) -> Value {
+    Value { name, value, min: range.0, max: range.1, step: 5, default, unit: "%", set }
+}
+
+fn controls(e: &Editor, w: f32) -> El {
     let art = &e.art;
-    let line = |name: &str, control: El| {
-        row()
-            .w_full()
-            .h(36.)
-            .center_y()
-            .justify_between()
-            .child(text(name.to_string()).font(body(13.)).color(t.muted))
-            .child(control)
-    };
-    let amount = |name: &'static str, value: u32, min, max, set: fn(&mut Project, u32)| {
-        let range = Range { min, max, step: 5, width: 160. };
-        let change = slider(name, name, value, range, s.held == Some(name), t, move |s: &mut State, v, held| {
-            s.held = held.then_some(name);
-            set(&mut s.editor_mut().art, v);
-            s.refresh_art()
-        });
-        let value = row().w(40.).justify_end().child(text(format!("{value}%")).font(MONO).color(t.faint));
-        line(name, row().gap(6.).center_y().child(change).child(value))
-    };
-    let mut sources = row().gap(6.).center_y();
+    let new = Project::default();
+    let mut sources = row().flex_wrap();
     for (i, &label) in SOURCES.iter().enumerate() {
-        sources = sources.child(chip(label, art.source == i, t, move |s| {
+        sources = sources.child(option(label, label, art.source == i, move |s, _| {
             if i == 3 && s.editor_mut().art.image.is_none() {
-                s.import();
-                return;
+                return s.import();
             }
             s.editor_mut().art.source = i;
             s.refresh_art()
         }));
     }
-    let mut colors = row().gap(10.).center_y();
-    let swatches = [0xab7bff, 0xff5fb0, 0x5ac1ff, 0xffa333, 0x42f4b2, 0xffffff];
-    for (i, &color) in swatches.iter().enumerate() {
-        let dot = el().size(21., 21.).radius(ROUND).fill(Color::srgb(color));
-        let dot = if i == 0 { dot.gradient(Color::srgb(0xff9f78), Color::srgb(0x7142ec)) } else { dot };
-        colors = colors.child(
-            el().key(PALETTES[i])
-                .role("radio")
-                .label(PALETTES[i])
-                .checked(i == art.palette)
-                .focusable(true)
-                .focus_ring(2., 0., t.tint)
-                .size(28., 28.)
-                .center()
-                .radius(ROUND)
-                .border(1.5, if art.palette == i { t.tint } else { Color::TRANSPARENT })
-                .on_press(move |s: &mut State| {
-                    s.editor_mut().art.palette = i;
-                    s.refresh_art()
-                })
-                .child(dot),
-        );
-    }
-    let mut motions = row().gap(6.);
-    for (i, &name) in MOTIONS.iter().enumerate() {
-        motions = motions.child(chip(name, i == art.motion, t, move |s| {
-            s.editor_mut().art.motion = i;
-            s.render_art(true)
-        }))
-    }
-    let speed = [50, 100, 200];
-    let speeds = segments(
-        "art-speed",
-        "Animation speed",
-        &["0.5x", "1x", "2x"].map(String::from),
-        speed.iter().position(|v| *v == art.style.speed).unwrap_or(1),
-        t,
-        move |s: &mut State, i| {
-            s.editor_mut().art.style.speed = speed[i];
-            s.render_art(true)
-        },
-    );
-    let head = |name: &'static str| text(name).font(title(17.)).color(t.fg);
-    let mut panel = glass(18., t)
-        .w(SIDE)
-        .h_full()
-        .padding(18.)
-        .gap(6.)
-        .child(row().w_full().center_y().justify_between().child(head("Picture")).child(chip(
-            if e.importing { "Opening..." } else { "Import image" },
-            false,
-            t,
-            State::import,
+    let import = if e.importing { "Opening..." } else { "Import a photo" };
+    let mut picture = col()
+        .child(row().center_y().justify_between().child(display("Picture", 22., WHITE)).child(link(
+            "import",
+            import,
+            true,
+            |s, _| s.import(),
         )))
         .child(sources);
     if art.source == 3 {
-        panel = panel.child(amount("Crop focus", art.focus, 0, 100, |p, n| p.focus = n));
+        let focus = slider("Crop focus", art.focus, (0, 100), new.focus, |s, v, _| {
+            s.editor_mut().art.focus = v;
+            s.refresh_art()
+        });
+        picture = picture.child(focus.slim(w));
     }
-    panel = panel
-        .child(el().h(3.))
-        .child(head("Colour & detail"))
-        .child(line(PALETTES[art.palette], colors))
-        .child(amount("Brightness", art.brightness, 0, 200, |p, n| p.brightness = n))
-        .child(amount("Contrast", art.style.contrast, 0, 100, |p, n| p.style.contrast = n))
-        .child(amount("Density", art.style.density, 50, 300, |p, n| p.style.density = n))
-        .child(line(
-            "Invert",
-            switch("art-invert", "Invert", art.invert, t, |s: &mut State| {
-                let e = s.editor_mut();
-                e.art.invert = !e.art.invert;
+
+    let mut colors = row().h(38.).gap(12.).center_y();
+    for (i, &color) in SWATCHES.iter().enumerate() {
+        let dot = el().size(20., 20.).radius(10.).fill(c(color));
+        let dot = if i == 0 { dot.gradient(c(0xff9f78), c(0x7142ec)) } else { dot };
+        colors = colors.child(
+            press(PALETTES[i], PALETTES[i], move |s, _| {
+                s.editor_mut().art.palette = i;
                 s.refresh_art()
-            }),
-        ))
-        .child(el().h(3.))
-        .child(head("Motion"))
-        .child(motions);
-    if art.motion != 0 {
-        panel = panel.child(line("Speed", speeds))
+            })
+            .role("radio")
+            .checked(i == art.palette)
+            .size(28., 28.)
+            .center()
+            .radius(14.)
+            .border(1.5, if art.palette == i { c(PINK) } else { Color::TRANSPARENT })
+            .child(dot),
+        );
     }
-    panel
-        .child(el().grow(1.))
-        .child(el().w_full().h(1.).fill(t.line))
+    let colour = col()
+        .child(row().h(38.).center_y().justify_between().child(display("Colour", 22., WHITE)).child(txt(
+            PALETTES[art.palette],
+            14.,
+            GREY,
+        )))
+        .child(colors)
+        .child(el().h(4.))
         .child(
-            text(if e.message.is_empty() { "Saves a new copy in My art.".to_string() } else { e.message.clone() })
-                .w(315.)
-                .max_lines(2)
-                .font(body(13.))
-                .color(if e.message.is_empty() { t.faint } else { t.tint }),
+            slider("Brightness", art.brightness, (0, 200), new.brightness, |s, v, _| {
+                s.editor_mut().art.brightness = v;
+                s.refresh_art()
+            })
+            .slim(w),
         )
-        .child(metal("save-art", "Save to gallery", t, State::save_art).w_full().justify_between())
+        .child(
+            slider("Contrast", art.style.contrast, (0, 100), new.style.contrast, |s, v, _| {
+                s.editor_mut().art.style.contrast = v;
+                s.refresh_art()
+            })
+            .slim(w),
+        )
+        .child(
+            slider("Density", art.style.density, (50, 300), new.style.density, |s, v, _| {
+                s.editor_mut().art.style.density = v;
+                s.refresh_art()
+            })
+            .slim(w),
+        )
+        .child(switch("art-invert", "Invert", art.invert, |s, _| {
+            let e = s.editor_mut();
+            e.art.invert = !e.art.invert;
+            s.refresh_art()
+        }));
+
+    let mut motions = row().flex_wrap();
+    for (i, &name) in MOTIONS.iter().enumerate() {
+        motions = motions.child(option(name, name, i == art.motion, move |s, _| {
+            s.editor_mut().art.motion = i;
+            s.render_art(true)
+        }));
+    }
+    let mut motion = col().child(row().h(38.).center_y().child(display("Motion", 22., WHITE))).child(motions);
+    if art.motion != 0 {
+        let mut speeds = row();
+        for (percent, name) in SPEEDS {
+            speeds = speeds.child(option(name, name, art.style.speed == percent, move |s, _| {
+                s.editor_mut().art.style.speed = percent;
+                s.render_art(true)
+            }));
+        }
+        motion = motion.child(speeds);
+    }
+    col().w(w).gap(14.).child(picture).child(colour).child(motion).child(el().h(10.))
 }
 
-pub(super) fn view(s: &State, t: Theme) -> El {
-    let e = s.editor.as_ref().unwrap();
-    let name = input("art-name", "Wallpaper name", 250., |s| &mut s.editor_mut().name, &e.name, t);
-    let orientation = segments(
-        "orientation",
-        "Preview shape",
-        &["Landscape", "Portrait"].map(String::from),
-        usize::from(e.portrait),
-        t,
-        |s: &mut State, i| {
-            s.editor_mut().portrait = i == 1;
-            s.refresh_art()
-        },
-    );
-    let play = if e.art.motion == 0 {
-        text("Still").font(body(13.)).color(t.faint)
-    } else {
-        chip("Play once", false, t, |s| s.render_art(true))
-    };
-    let bar = row().w_full().h(40.).center_y().gap(10.).child(name).child(el().grow(1.)).child(orientation).child(play);
-    let (w, h) = e.size();
-    let canvas = el()
-        .w_full()
-        .h(390.)
-        .center()
-        .radius(14.)
-        .border(1., t.line)
-        .fill(Color::srgb(0x060407))
-        .child(el().size(w as f32, h as f32).radius(9.).pixels(&e.preview));
-    let mut looks = row().w_full().flex_wrap().gap(6.);
-    for look in Look::ALL.into_iter().skip(1) {
-        let selected = e.art.style.look == look && e.art.style.chars.is_empty();
-        looks = looks.child(chip(look.names().0, selected, t, move |s| {
-            s.editor_mut().chars = TextEdit::default();
-            s.editor_mut().art.style.look = look;
+pub(super) fn view(s: &State, w: f32, h: f32) -> El {
+    let Some(e) = &s.editor else { return el() };
+    let side = 320.;
+    let left = w - EDGE * 2. - side - 48.;
+    let name = text_input(&e.name, title_font(30.))
+        .key("art-name")
+        .label("Wallpaper name")
+        .single_line()
+        .grow(1.)
+        .color(c(WHITE))
+        .placeholder("Name your wallpaper", c(DIM))
+        .on_edit(|s: &mut State| &mut s.editor_mut().name)
+        .on_input_change(|s: &mut State, _| s.editor_mut().message.clear());
+    let mut bar = row().w_full().h(52.).center_y().child(name);
+    if e.art.motion != 0 {
+        bar = bar.child(link("play", "Play once", true, |s, _| s.render_art(true)).pr(22.));
+    }
+    for (label, portrait) in [("Landscape", false), ("Portrait", true)] {
+        bar = bar.child(option(label, label, e.portrait == portrait, move |s, _| {
+            s.editor_mut().portrait = portrait;
             s.refresh_art()
         }));
     }
-    looks = looks.child(input("art-chars", "Custom characters", 162., |s| &mut s.editor_mut().chars, &e.chars, t));
-    let caption = input("art-caption", "Add text", 245., |s| &mut s.editor_mut().caption, &e.caption, t);
-    let value = |name: &'static str, v, min, max, set: fn(&mut Project, u32)| {
-        let range = Range { min, max, step: 5, width: 113. };
-        row().gap(8.).center_y().child(text(name).font(body(13.)).color(t.muted)).child(slider(
-            name,
-            name,
-            v,
-            range,
-            s.held == Some(name),
-            t,
-            move |s: &mut State, n, held| {
-                s.held = held.then_some(name);
-                set(&mut s.editor_mut().art, n);
+    let stage = row()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .center()
+        .radius(10.)
+        .fill(c(0x0d080b))
+        .on_layout_tx(|s: &mut State, at, tx| {
+            let stage = [at[2], at[3]].map(|n| (n * tx.scale()) as u32).into();
+            if s.editor_mut().stage != stage {
+                s.editor_mut().stage = stage;
+                s.refresh_art();
+            }
+        })
+        // The picture has the size of its pixels. Scale it back to points on a scaled monitor.
+        .child(el().w_full().h_full().radius(8.).pixels_fit(&e.preview, rune::SurfaceFit::Fit));
+    let mut looks = row().w_full().flex_wrap().center_y();
+    for look in Look::ALL.into_iter().skip(1) {
+        let chosen = e.art.style.look == look && e.art.style.chars.is_empty();
+        looks = looks.child(option(look.names().2, look.names().0, chosen, move |s, _| {
+            let e = s.editor_mut();
+            e.chars = TextEdit::default();
+            e.art.style.look = look;
+            s.refresh_art()
+        }));
+    }
+    let third = (left - 40.) / 3.;
+    let new = Project::default();
+    let words = row()
+        .w_full()
+        .gap(20.)
+        .items_end()
+        .child(
+            col()
+                .gap(8.)
+                .child(field(third).child(input(
+                    "art-chars",
+                    "Your characters",
+                    |s| &mut s.editor_mut().chars,
+                    &e.chars,
+                )))
+                .child(field(third).child(input(
+                    "art-caption",
+                    "Add text",
+                    |s| &mut s.editor_mut().caption,
+                    &e.caption,
+                ))),
+        )
+        .child(
+            slider("Text size", e.art.size, (10, 100), new.size, |s, v, _| {
+                s.editor_mut().art.size = v;
+                s.refresh_art()
+            })
+            .slim(third),
+        )
+        .child(
+            slider("Text height", e.art.position, (0, 100), new.position, |s, v, _| {
+                s.editor_mut().art.position = v;
+                s.refresh_art()
+            })
+            .slim(third),
+        );
+    let picture = col().w(left).h_full().gap(12.).child(bar).child(stage).child(looks).child(words);
+
+    let (message, ink) =
+        if e.message.is_empty() { ("Saves a new copy in My art.", DIM) } else { (e.message.as_str(), PINK) };
+    let save = col().gap(8.).child(txt(message, 14., ink).w(side).max_lines(2)).child(
+        row().center_y().gap(24.).child(pill("save-art", "Save to my art", 210., |s, _| s.save_art())).child(link(
+            "art-reset",
+            "Start over",
+            false,
+            |s, _| {
+                s.editor_mut().load(Project::default());
                 s.refresh_art()
             },
-        ))
-    };
-    let text_bar = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(caption)
-        .child(value("Text size", e.art.size, 10, 100, |p, n| p.size = n))
-        .child(value("Height", e.art.position, 0, 100, |p, n| p.position = n));
-    let reset = chip("Reset", false, t, |s| {
-        s.editor_mut().load(Project::default());
-        s.refresh_art()
-    });
-    let title = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(text("Look & text").font(title(17.)).color(t.fg))
-        .child(reset);
-    let left = col().w(700.).h_full().gap(12.).child(bar).child(canvas).child(title).child(looks).child(text_bar);
-    row().w_full().grow(1.).min_h(0.).padding(20.).gap(20.).child(left).child(controls(s, t))
+        )),
+    );
+    let controls =
+        col().key("art-controls").w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(controls(e, side));
+    let side = col().w(side).h_full().gap(12.).child(controls).child(save);
+    row().absolute(EDGE, 62.).size(w - EDGE * 2., h - 62. - 28.).gap(48.).child(picture).child(side)
 }

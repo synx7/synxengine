@@ -47,6 +47,8 @@ pub struct Config {
     pub change_every: u32,
     /// Pick only from the favourites, if there are any.
     pub only_favorites: bool,
+    /// Look for a new version now and then, and install it.
+    pub updates: bool,
 }
 
 impl Default for Config {
@@ -61,6 +63,7 @@ impl Default for Config {
             favorites: Vec::new(),
             change_every: 0,
             only_favorites: false,
+            updates: true,
         }
     }
 }
@@ -83,6 +86,7 @@ impl Config {
                 "favorites" => c.favorites = value.split(',').filter(|s| is_slug(s)).map(String::from).collect(),
                 "change_every" => c.change_every = value.parse().unwrap_or(0).min(60 * 24 * 7),
                 "only_favorites" => c.only_favorites = value == "true",
+                "updates" => c.updates = value != "false",
                 k => {
                     if let Some(id) = k.strip_prefix("monitor.")
                         && is_slug(value)
@@ -97,7 +101,7 @@ impl Config {
 
     pub fn to_text(&self) -> String {
         let mut s = format!(
-            "piece={}\nfit={}\nstyle={}\nmax_fps={}\npause_on_battery={}\nchange_every={}\nonly_favorites={}\nfavorites={}\n",
+            "piece={}\nfit={}\nstyle={}\nmax_fps={}\npause_on_battery={}\nchange_every={}\nonly_favorites={}\nupdates={}\nfavorites={}\n",
             self.piece,
             self.fit.name(),
             self.style.key(),
@@ -105,6 +109,7 @@ impl Config {
             self.pause_on_battery,
             self.change_every,
             self.only_favorites,
+            self.updates,
             self.favorites.join(",")
         );
         for (id, piece) in &self.monitors {
@@ -182,6 +187,7 @@ mod tests {
         let mut c = Config { piece: "moonlit-sea".into(), fit: Fit::Whole, max_fps: 12, ..Config::default() };
         (c.style.look, c.style.chars) = (crate::style::Look::Dots, "o=O".into());
         (c.favorites, c.change_every, c.only_favorites) = (vec!["plasma".into(), "campfire".into()], 60, true);
+        c.updates = false;
         c.monitors.insert(r"\\?\DISPLAY#GSM5B09#5&1".into(), "matrix-rain".into());
         assert_eq!(Config::parse(&c.to_text()), c);
     }

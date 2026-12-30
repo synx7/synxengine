@@ -1,7 +1,7 @@
 //! Maintenance tasks. Run with `cargo run --release -p xtask -- <task>`:
 //!
 //! - `pack <ascii-magic-art>` builds the files in `assets` from a checkout.
-//! - `dist` joins the release builds into `dist/synxengine-setup.exe`.
+//! - `dist <builds> <out.exe>` joins the three programs in a folder into one setup file.
 //! - `verify <golden.txt>` compares every piece with frames from `tools/golden.mjs` (Node).
 //! - `record-all <w>x<h> [n]` records every (nth) piece at that monitor size and reports cost and failures.
 //! - `sheet <w>x<h> <out.bmp> <style> <piece>...` draws how pieces look on such a monitor. A style
@@ -38,24 +38,24 @@ fn main() -> Res<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["pack", from] => pack(Path::new(from)),
-        ["dist"] => dist(),
+        ["dist", from, out] => dist(Path::new(from), Path::new(out)),
         ["verify", golden] => verify(golden),
         ["record-all", size] => record_all(size, 1),
         ["record-all", size, every] => record_all(size, every.parse()?),
         ["sheet", size, out, style, ref pieces @ ..] => sheet(size, out, style, pieces),
         ["film", size, style, piece] => film(size, style, piece),
-        _ => Err("usage: pack <upstream> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <style> <piece>... | film <w>x<h> <style> <piece>".into()),
+        _ => Err("usage: pack <upstream> | dist <builds> <out.exe> | verify <golden.txt> | record-all <w>x<h> [n] | sheet <w>x<h> <out.bmp> <style> <piece>... | film <w>x<h> <style> <piece>".into()),
     }
 }
 
 /// The setup program, then both programs packed, then the packed size and a mark.
-fn dist() -> Res<()> {
-    let read = |name: &str| fs::read(format!("target/release/{name}.exe")).map_err(|e| format!("{name}: {e}"));
+fn dist(from: &Path, out: &Path) -> Res<()> {
+    let read = |name: &str| fs::read(from.join(format!("{name}.exe"))).map_err(|e| format!("{name}: {e}"));
     let (setup, a, b) = (read("synxengine-setup")?, read("synxengine")?, read("synxengine-settings")?);
     let packed = common::pack::pack(&[&(a.len() as u64).to_le_bytes()[..], &a, &b].concat());
     let file = [&setup[..], &packed, &(packed.len() as u64).to_le_bytes(), b"SYNXPACK"].concat();
-    fs::create_dir_all("dist")?;
-    fs::write("dist/synxengine-setup.exe", &file)?;
+    fs::create_dir_all(out.with_file_name(""))?;
+    fs::write(out, &file)?;
     println!("programs {} KB, setup file {} KB", (a.len() + b.len()) / 1024, file.len() / 1024);
     Ok(())
 }

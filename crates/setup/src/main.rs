@@ -1,21 +1,34 @@
 //! Installs synxengine for the current user, without admin rights, and removes it again.
 //!
-//! `xtask dist` appends both programs, packed, to this one. The installed `uninstall.exe` is this
-//! program without them.
+//! `xtask dist` appends both programs, packed, to this one. The installed `synxengine-setup.exe` is this
+//! program without them, and also looks for updates.
 //!
 //! - no arguments: ask, then install
 //! - `--silent`: install or update without questions
+//! - `--update [--manual]`: look for a newer release and install it, see `update`
 //! - `--uninstall [--silent]`: remove the programs, settings and cache. Keep user art.
+//!
+//! An updater of any later version runs the new setup file with `--silent --from-update`. That and
+//! the exit code `UNDONE` must keep their meaning.
 #![windows_subsystem = "windows"]
+mod http;
+mod release;
+mod swap;
+mod update;
 
-use common::{HOST_CLASS, ICON, autostart, config, monitor::wide, pack};
+use common::{
+    HOST_CLASS, ICON, autostart, config,
+    monitor::wide,
+    pack,
+    update::{CHECK, MANUAL, PROGRAM, Report, Status, VERSION},
+};
 use std::{
-    env, fs, io,
+    env, fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     ptr::null,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -25,15 +38,18 @@ use windows::{
     core::{HSTRING, Interface},
 };
 use windows_sys::Win32::{
-    Foundation::HWND,
-    System::{LibraryLoader::GetModuleHandleW, Registry::*},
+    Foundation::{CloseHandle, HWND},
+    System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
     UI::{Controls::*, WindowsAndMessaging::*},
 };
 use windows_sys::w;
 
 const NAME: &str = "synxengine";
 const PROGRAMS: [&str; 2] = ["synxengine.exe", "synxengine-settings.exe"];
-const UNINSTALLER: &str = "uninstall.exe";
+/// What this program was called next to the others before it could update them.
+const OLD_NAME: &str = "uninstall.exe";
+/// The exit code when the new version did not start and the old one is back.
+const UNDONE: i32 = 3;
 /// The last 16 bytes of a setup file: the size of the packed programs, then this.
 const MARK: &[u8; 8] = b"SYNXPACK";
 const ENTRY: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\synxengine");
@@ -44,11 +60,19 @@ type Res<T> = Result<T, String>;
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
+    if has(CHECK) {
+        std::process::exit(i32::from(update::run(has(MANUAL)).is_err()));
+    }
     let silent = has("--silent");
     let result = match args.iter().position(|a| a == "--remove") {
         Some(i) => remove(args.get(i + 1).map_or("", |s| s), silent),
         None if has("--uninstall") => uninstall(silent),
-        None => install(silent),
+        None => match install(silent, has("--from-update")) {
+            Ok(true) => Ok(()),
+            Ok(false) if silent => std::process::exit(UNDONE),
+            Ok(false) => Err("The new version did not start on this computer, so the old one is back.".into()),
+            Err(e) => Err(e),
+        },
     };
     if let Err(e) = result {
         if !silent {
@@ -91,38 +115,85 @@ fn split(file: &[u8]) -> Option<(&[u8], [Vec<u8>; 2])> {
     Some((&rest[..start], [a.to_vec(), b.to_vec()]))
 }
 
-fn install(silent: bool) -> Res<()> {
+/// Returns false when a new version did not start and the old one is back.
+fn install(silent: bool, from_update: bool) -> Res<bool> {
     let me = env::current_exe().and_then(fs::read).map_err(|e| format!("Could not read this file: {e}"))?;
     let (bare, programs) = split(&me).ok_or("This setup file is damaged. Please download it again.")?;
     let dir = install_dir()?;
-    let update = dir.join(PROGRAMS[0]).exists();
+    let app = dir.join(PROGRAMS[0]);
+    let update = app.exists();
     let start = if silent {
         autostart::is_on()
     } else {
         match ask(update) {
             Some(start) => start,
-            None => return Ok(()),
+            None => return Ok(true),
         }
     };
-    close_running();
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
-    for (name, data) in PROGRAMS.iter().zip(&programs).chain([(&UNINSTALLER, &bare.to_vec())]) {
-        replace(&dir.join(name), data).map_err(|e| format!("Could not write {name}: {e}"))?;
+    // The updater that runs this has its turn already.
+    let _turn = if from_update { None } else { update::Turn::take(60_000) };
+    // An update must not turn on a wallpaper that the user turned off, or close a window in use.
+    let run = !from_update || !host().is_null();
+    if !from_update {
+        close(gallery);
     }
-    let app = dir.join(PROGRAMS[0]);
-    make_shortcut(&app).map_err(|e| format!("Could not make the Start menu entry: {e}"))?;
-    register(&dir, programs.iter().map(Vec::len).sum::<usize>() + bare.len());
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not make {}: {e}", dir.display()))?;
+    let files = [(PROGRAMS[0], &programs[0][..]), (PROGRAMS[1], &programs[1]), (PROGRAM, bare)];
+    let swap = swap::Swap::new(&dir, &files).map_err(|e| format!("Could not write the programs: {e}"))?;
+    // Everything is in place, so the wallpaper is gone only for a moment.
+    close(host);
+    if run && !starts(&app) {
+        if !update {
+            return Err("Installed, but the wallpaper did not start.".into());
+        }
+        close(host);
+        swap.undo();
+        _ = start_app(&app);
+        return Ok(false);
+    }
+    swap::clean(&dir);
+    _ = fs::remove_file(dir.join(OLD_NAME));
+    if !update || shortcut()?.exists() {
+        make_shortcut(&app).map_err(|e| format!("Could not make the Start menu entry: {e}"))?;
+    }
+    register(&dir, files.iter().map(|f| f.1.len()).sum());
     if start {
         autostart::enable(&app)
     } else {
         autostart::set(false)
     }
-    let run = |exe: PathBuf| Command::new(exe).spawn().map(drop);
-    run(app).map_err(|e| format!("Installed, but it did not start: {e}"))?;
+    _ = Report::new(if update { Status::Installed } else { Status::Current }).save();
     if !silent && !update {
-        _ = run(dir.join(PROGRAMS[1]));
+        _ = Command::new(dir.join(PROGRAMS[1])).spawn();
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Start the wallpaper, and see whether it stays.
+fn starts(app: &Path) -> bool {
+    let Ok(mut child) = start_app(app) else { return false };
+    let begin = Instant::now();
+    let mut up: Option<Instant> = None;
+    while begin.elapsed() < Duration::from_secs(15) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if up.is_none() && owner(host()) == child.id() {
+            up = Some(Instant::now());
+        }
+        if up.is_some_and(|up| up.elapsed() > Duration::from_secs(2)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    _ = child.kill();
+    _ = child.wait();
+    false
+}
+
+/// The updater runs at a low priority, which must not go over to the wallpaper.
+fn start_app(app: &Path) -> std::io::Result<Child> {
+    Command::new(app).creation_flags(NORMAL_PRIORITY_CLASS).spawn()
 }
 
 /// Ask before the first change. Returns whether to start with Windows, or nothing when cancelled.
@@ -163,32 +234,56 @@ fn ask(update: bool) -> Option<bool> {
     }
 }
 
-/// Close the wallpaper and the gallery, wherever they run from.
-fn close_running() {
-    let find = || unsafe {
-        let host: HWND = FindWindowW(wide(HOST_CLASS).as_ptr(), null());
-        [host, FindWindowW(null(), wide(NAME).as_ptr())].into_iter().find(|h| !h.is_null())
-    };
-    for _ in 0..50 {
-        let Some(window) = find() else { return };
-        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
-        std::thread::sleep(Duration::from_millis(100));
+/// The hidden window of the wallpaper, or null.
+fn host() -> HWND {
+    unsafe { FindWindowW(wide(HOST_CLASS).as_ptr(), null()) }
+}
+
+/// The window of the gallery, or null. A folder window can have the same title.
+fn gallery() -> HWND {
+    let mut window = std::ptr::null_mut();
+    loop {
+        window = unsafe { FindWindowExW(std::ptr::null_mut(), window, null(), wide(NAME).as_ptr()) };
+        if window.is_null() || program(owner(window)).contains("synxengine-settings") {
+            return window;
+        }
     }
 }
 
-/// Swap a file for a new one. A recording may still run for some seconds and hold the old one.
-fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
-    let new = path.with_extension("new");
-    fs::write(&new, data)?;
-    let mut tries = 0;
-    loop {
-        match fs::rename(&new, path) {
-            Err(_) if tries < 100 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            done => return done,
+/// The path of a running program, or nothing.
+fn program(id: u32) -> String {
+    let (mut path, mut n) = ([0u16; 1024], 1024);
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) == 0 {
+            n = 0;
         }
+        CloseHandle(process);
+    }
+    String::from_utf16_lossy(&path[..n as usize])
+}
+
+/// The process of a window, or 0.
+fn owner(window: HWND) -> u32 {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut id) };
+    id
+}
+
+/// Close a program by its window, wherever it runs from. One that does not answer is ended.
+fn close(find: fn() -> HWND) {
+    let window = find();
+    if window.is_null() {
+        return;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, owner(window));
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        if WaitForSingleObject(process, 5000) != 0 {
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, 2000);
+        }
+        CloseHandle(process);
     }
 }
 
@@ -206,10 +301,10 @@ fn make_shortcut(app: &Path) -> windows::core::Result<()> {
 
 /// The entry in the list of installed apps.
 fn register(dir: &Path, size: usize) {
-    let uninstaller = dir.join(UNINSTALLER);
+    let uninstaller = dir.join(PROGRAM);
     let texts = [
         ("DisplayName", NAME.to_string()),
-        ("DisplayVersion", env!("CARGO_PKG_VERSION").into()),
+        ("DisplayVersion", VERSION.into()),
         ("Publisher", "synx".into()),
         ("DisplayIcon", dir.join(PROGRAMS[0]).display().to_string()),
         ("InstallLocation", dir.display().to_string()),
@@ -262,12 +357,15 @@ fn remove(dir: &str, silent: bool) -> Res<()> {
     if dir != install_dir()? {
         return Err("That is not where synxengine is installed.".into());
     }
-    close_running();
+    let _turn = update::Turn::take(60_000);
+    close(gallery);
+    close(host);
     autostart::set(false);
     _ = fs::remove_file(shortcut()?);
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, ENTRY) };
     _ = fs::remove_file(config::config_path());
     _ = fs::remove_dir_all(config::cache_dir());
+    _ = fs::remove_file(common::update::path());
     for data in config::data_dirs() {
         // Leave the user's artwork and any other personal files in place.
         _ = fs::remove_dir(data);

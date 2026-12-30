@@ -8,6 +8,7 @@ pub mod raster;
 pub mod reel;
 pub mod style;
 pub mod thumbs;
+pub mod update;
 
 /// Page background and default ink, from upstream `renderTo`.
 pub const BG: u32 = 0x09090b;
@@ -25,3 +26,5 @@ pub const HOST_CLASS: &str = "synxengine-host";
 pub const MSG_RELOAD: u32 = 0x8001;
 /// A recording has something new in the cache.
 pub const MSG_RECORDED: u32 = 0x8002;
+/// The updater looked for a new version and is done.
+pub const MSG_CHECKED: u32 = 0x8004;
